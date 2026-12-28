@@ -32,6 +32,7 @@
 #include "input_common/main.h"
 #include "lichii/bootmanager.h"
 #include "lichii/configuration/configure_input_player.h"
+#include "lichii/controller_routing.h"
 #include "lichii/configuration/configure_input_player_widget.h"
 #include "lichii/configuration/configure_mouse_panning.h"
 #include "lichii/configuration/input_profiles.h"
@@ -1613,8 +1614,10 @@ void ConfigureInputPlayer::ConnectPlayer(bool connected) {
 }
 
 void ConfigureInputPlayer::UpdateInputDeviceCombobox() {
-    // Skip input device persistence if "Input Devices" is set to "Any".
-    if (ui->comboDevices->currentIndex() == 0) {
+    // "Any" is a manual placeholder, not a physical controller. For auto-managed
+    // P1/P2 derive the selector from the actual mapped input device instead.
+    if (ui->comboDevices->currentIndex() == 0 &&
+        (player_index >= 2 || !ControllerRouting::AutomaticEnabled())) {
         UpdateInputDevices();
         return;
     }
