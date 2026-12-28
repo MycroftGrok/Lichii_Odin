@@ -3,14 +3,14 @@ name: Lichii Odin - Native Linux ARM64 Build
 on:
   push:
     branches:
-      - odin/build817-pr1903-optional
+      - odin/build817-full-integration
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: lichii-odin-arm64-build817
+  group: lichii-odin-arm64-full-integration
   cancel-in-progress: false
 
 jobs:
@@ -102,6 +102,15 @@ jobs:
           readelf -h build/release/bin/lichii | grep -F AArch64
           ccache --show-stats
 
+      - name: Run Steam integration regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m compileall -q scripts
+          python3 -m unittest discover -s scripts/tests -p 'test_steam*.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_duplicate*.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_manual_artwork.py' -v
+
       - name: Package self-contained Odin ARM64 AppImage and tar.gz
         shell: bash
         run: |
@@ -117,6 +126,10 @@ jobs:
           chmod +x "$tools"/*.AppImage
           cp build/release/bin/nx2_switches.txt AppDir/usr/bin/
           cp -r build/release/bin/fonts AppDir/usr/share/lichii/
+          # Include the exact Steam integration Python tools in the portable package.
+          mkdir -p AppDir/usr/share/lichii/tools
+          cp scripts/steam-integration.py scripts/steam_*.py AppDir/usr/share/lichii/tools/
+          chmod 0755 AppDir/usr/share/lichii/tools/steam-integration.py
           if [ -f build/release/bin/librenhdrum.so ]; then
             cp build/release/bin/librenhdrum.so AppDir/usr/bin/
             if [ -d build/release/bin/licenses/renhdrum ]; then
