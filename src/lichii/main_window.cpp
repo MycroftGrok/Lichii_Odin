@@ -16,6 +16,10 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 #include <QSysInfo>
 #include <QCoreApplication>
 #include <QTimer>

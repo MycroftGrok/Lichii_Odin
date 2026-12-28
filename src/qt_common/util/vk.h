@@ -57,12 +57,15 @@ namespace VkDeviceInfo {
 class Record {
 public:
     explicit Record(std::string_view name, const std::vector<VkPresentModeKHR>& vsync_modes,
-                    bool has_broken_compute, bool fsr4_capable);
+                    bool has_broken_compute, bool fsr4_capable,
+                    bool integrated_gpu, u64 local_heap_bytes);
     ~Record();
 
     const std::string name;
     const std::vector<VkPresentModeKHR> vsync_support;
     const bool has_broken_compute;
+    const bool integrated_gpu; ///< Vulkan-reported integrated GPU type
+    const u64 local_heap_bytes; ///< Device-local heap bytes, not free/dedicated VRAM
     const bool fsr4_capable; ///< VideoCommon::IsFsr4CapableGpu, IsFsr4PortGpu on Linux
 };
 
