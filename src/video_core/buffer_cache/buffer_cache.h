@@ -2052,6 +2052,7 @@ bool BufferCache<P>::DMACopy(
     src_buffer.MarkUsage(copy.src_offset, copy.size);
     dest_buffer.MarkUsage(copy.dst_offset, copy.size);
     runtime.CopyBuffer(dest_buffer, src_buffer, copies, true);
+    dest_buffer.SetGpuWriteTick(runtime.CurrentTick());
     if (gpu_written_dest) {
         *gpu_written_dest = tmp_intervals;
     }
@@ -2101,6 +2102,7 @@ bool BufferCache<P>::DMAClear(GPUVAddr dst_address, u64 amount, u32 value) {
                       Tegra::Nx2ListIndirect::OwedReader::Bind, false);
     const u32 offset = dest_buffer.Offset(*cpu_dst_address);
     runtime.ClearBuffer(dest_buffer, offset, size, value);
+    dest_buffer.SetGpuWriteTick(runtime.CurrentTick());
     dest_buffer.MarkUsage(offset, size);
     if (Tegra::g_nx2_ampere.load(std::memory_order_relaxed)) {
         Nx2NoteListWrite(buffer, *cpu_dst_address, size);
@@ -4769,10 +4771,11 @@ void BufferCache<P>::UpdateComputeTextureBuffers() {
 
 template <class P>
 void BufferCache<P>::MarkWrittenBuffer(BufferId buffer_id, DAddr device_addr, u32 size, bool needs_sync) {
+    Buffer& buffer = slot_buffers[buffer_id];
     if (needs_sync) {
-        Buffer& buffer = slot_buffers[buffer_id];
         buffer.setWriteTick(runtime.CurrentTick());
     }
+    buffer.SetGpuWriteTick(runtime.CurrentTick());
     Nx2WidenOverOwed(slot_buffers[buffer_id], device_addr, size);
     Nx2ForgetOwed(device_addr, size);
     // The downloads already taken over this range hold older bytes: when their fences pop
@@ -5387,6 +5390,7 @@ void BufferCache<P>::JoinOverlap(BufferId new_buffer_id, BufferId overlap_id,
     });
     new_buffer.MarkUsage(copies[0].dst_offset, copies[0].size);
     runtime.CopyBuffer(new_buffer, overlap, copies, true);
+    new_buffer.SetGpuWriteTick(runtime.CurrentTick());
 #ifdef LICHII_LEGACY
     if (immediately_free)
         runtime.Finish();
@@ -5435,6 +5439,7 @@ BufferId BufferCache<P>::CreateBuffer(DAddr device_addr, u32 wanted_size, bool s
     new_buffer.setCreationId(++next_buffer_creation_id);
     const size_t size_bytes = new_buffer.SizeBytes();
     runtime.ClearBuffer(new_buffer, 0, size_bytes, 0);
+    new_buffer.SetGpuWriteTick(runtime.CurrentTick());
     new_buffer.MarkUsage(0, size_bytes);
     for (const BufferId overlap_id : overlap.ids) {
         JoinOverlap(new_buffer_id, overlap_id, !overlap.has_stream_leap);
@@ -6015,7 +6020,7 @@ void BufferCache<P>::DownloadBufferMemory(Buffer& buffer, DAddr device_addr, u64
 
     if constexpr (requires { buffer.Mapped(); }) {
         if (const auto mapped = buffer.Mapped(); !mapped.empty()) {
-            runtime.FinishForHostRead();
+            runtime.WaitForMappedRead(buffer.GpuWriteTick());
             const VideoCore::DownloadLanding landing{landing_begin, landing_end};
             const Common::RangeSet<DAddr> cpu_written = PendingCpuWriteRanges();
             for (const BufferCopy& copy : copies) {

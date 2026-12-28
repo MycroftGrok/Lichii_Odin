@@ -54,6 +54,9 @@ struct QueryCacheParams;
 /// OpenGL-like operations on Vulkan command buffers.
 class Scheduler {
 public:
+    [[nodiscard]] bool HostReadsMappedBuffers() const noexcept {
+        return host_reads_mapped_buffers;
+    }
     explicit Scheduler(const Device& device, StateTracker& state_tracker);
     ~Scheduler();
 
@@ -800,6 +803,7 @@ private:
 
     const Device& device;
     StateTracker& state_tracker;
+    const bool host_reads_mapped_buffers;
     const bool render_recorders;
     const bool buffer_arena;
 

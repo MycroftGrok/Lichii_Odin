@@ -128,6 +128,10 @@ public:
         write_tick = write_tick_;
     }
 
+    // PR1903: last GPU submission that may write this host-visible buffer.
+    [[nodiscard]] u64 GpuWriteTick() const noexcept { return gpu_write_tick; }
+    void SetGpuWriteTick(u64 tick) noexcept { gpu_write_tick = tick; }
+
     [[nodiscard]] u64 getLruTick() const noexcept {
         return lru_tick;
     }
@@ -151,6 +155,7 @@ private:
     size_t lru_id = SIZE_MAX;
     size_t size_bytes = 0;
     u64 write_tick = 0;
+    u64 gpu_write_tick = 0;
     u64 lru_tick = ~u64{0};
     u64 creation_id = 0;
 };

@@ -105,7 +105,11 @@ vk::Buffer CreateBuffer(const Device& device, const MemoryAllocator& memory_allo
                                                      sparse_alignment);
             }
             return memory_allocator.CreateBuffer(
-                buffer_ci, device.IsMoltenVK() ? MemoryUsage::Stream : MemoryUsage::DeviceLocal);
+                buffer_ci,
+                device.IsMoltenVK() || (device.IsIntegrated() && [] {
+                    const char* flag = std::getenv("EDEN_NX2_ODIN_PR1903");
+                    return flag && flag[0] == '1' && flag[1] == '\0';
+                }()) ? MemoryUsage::Stream : MemoryUsage::DeviceLocal);
         },
         [&] {
             static u32 logged{};
@@ -1130,6 +1134,14 @@ u64 BufferCacheRuntime::QueueForHostRead() {
         scheduler.Flush();
     }
     return tick;
+}
+
+void BufferCacheRuntime::WaitForMappedRead(u64 write_tick) {
+    if (!scheduler.HostReadsMappedBuffers() || write_tick == 0) {
+        FinishForHostRead();
+        return;
+    }
+    WaitForHostRead(write_tick);
 }
 
 void BufferCacheRuntime::WaitForHostRead(u64 tick) {

@@ -127,6 +127,10 @@ bool Scheduler::DeviceSupportsRenderFollower(const Device& device) {
 
 Scheduler::Scheduler(const Device& device_, StateTracker& state_tracker_)
     : device{device_}, state_tracker{state_tracker_},
+      host_reads_mapped_buffers{device_.IsIntegrated() && !device_.IsMoltenVK() && [] {
+          const char* flag = std::getenv("EDEN_NX2_ODIN_PR1903");
+          return flag && flag[0] == '1' && flag[1] == '\0';
+      }()},
       render_recorders{VideoCommon::GpuSplit::RenderThreadOn() &&
                        DeviceSupportsRenderFollower(device_)},
       buffer_arena{render_recorders && VideoCommon::GpuSplit::RenderSwitch("EDEN_NX2_BUFFER_ARENA")},
@@ -1379,6 +1383,16 @@ u64 Scheduler::SubmitExecution(VkSemaphore signal_semaphore, VkSemaphore wait_se
         if (trace_work_pool) {
             trace_work = {};
             trace_pass = {};
+        }
+        if (host_reads_mapped_buffers) {
+            static constexpr VkMemoryBarrier HOST_READ_BARRIER{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+            };
+            cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                   VK_PIPELINE_STAGE_HOST_BIT, 0, HOST_READ_BARRIER);
         }
         cmdbuf.End();
 
