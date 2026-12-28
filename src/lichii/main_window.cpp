@@ -17,6 +17,7 @@
 #include <tuple>
 #include <utility>
 #include <QSysInfo>
+#include <QTimer>
 #include <QAction>
 #include <QApplication>
 #include <QFile>
@@ -47,6 +48,7 @@
 
 #include "common/fs/ryujinx_compat.h"
 #include "main_window.h"
+#include "lichii/controller_routing.h"
 #include "network/network.h"
 #include "qt_common/discord/discord.h"
 #include "ui_main.h"
@@ -1774,6 +1776,30 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     ConnectWidgetEvents();
 
     QtCommon::SetupHID();
+    // Preserve validated Odin idle-only P1/P2 routing. Active games are never remapped.
+    auto* odin_controller_timer = new QTimer(this);
+    odin_controller_timer->setInterval(2500);
+    connect(odin_controller_timer, &QTimer::timeout, this, [this]() {
+        if (emulation_running || boot_in_progress || !input_subsystem ||
+            QApplication::activeModalWidget()) {
+            return;
+        }
+        if (ControllerRouting::AutomaticEnabled()) {
+            input_subsystem->PumpEvents(true);
+        }
+        QString outcome;
+        if (ControllerRouting::MaybeApply(*input_subsystem, *QtCommon::system, &outcome)) {
+            config->SaveAllValues();
+            controller_dialog->refreshConfiguration();
+            ControllerRouting::RecordAutomaticBaseline();
+        }
+    });
+    odin_controller_timer->start();
+    if (!emulation_running && !boot_in_progress && input_subsystem &&
+        ControllerRouting::MaybeApply(*input_subsystem, *QtCommon::system)) {
+        config->SaveAllValues();
+        ControllerRouting::RecordAutomaticBaseline();
+    }
     controller_dialog->refreshConfiguration();
 
     UpdateWindowTitle();
@@ -9963,6 +9989,10 @@ void MainWindow::UpdateInputDrivers() {
 }
 
 void MainWindow::AutoAssignSingleController() {
+    // Odin multi-pad routing owns P1/P2 while enabled.
+    if (ControllerRouting::AutomaticEnabled()) {
+        return;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (now - last_controller_autodetect < std::chrono::seconds{1}) {
         return;
