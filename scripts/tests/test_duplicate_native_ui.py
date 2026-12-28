@@ -7,9 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-ROOT = Path.home() / 'Applications/Lichii/source'
+ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / 'scripts/steam_duplicate_manager.py'
-SOURCE = ROOT / 'src/yuzu/main_window.cpp'
+SOURCE = ROOT / 'src/lichii/main_window.cpp'
 sys.path.insert(0, str(MODULE.parent))
 import steam_duplicate_manager as mgr
 
