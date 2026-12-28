@@ -31,6 +31,7 @@
 #include "lichii/configuration/configure_camera.h"
 #include "lichii/configuration/configure_debug_controller.h"
 #include "lichii/configuration/configure_input.h"
+#include "lichii/controller_routing.h"
 #include "lichii/configuration/configure_input_advanced.h"
 #include "lichii/configuration/configure_input_player.h"
 #include "lichii/configuration/configure_microphone.h"
@@ -530,6 +531,10 @@ void ConfigureInput::ApplyConfiguration() {
         docked_mode_selected ? Settings::ConsoleMode::Docked : Settings::ConsoleMode::Handheld);
     OnDockedModeChanged(pre_docked_mode, docked_mode_selected, system);
 
+    if (ControllerRouting::PreferExternal() != ui->checkPreferExternalPlayer1->isChecked()) {
+        ControllerRouting::SetPreferExternal(ui->checkPreferExternalPlayer1->isChecked());
+    }
+
     Settings::values.vibration_enabled.SetValue(ui->vibrationGroup->isChecked());
     Settings::values.motion_enabled.SetValue(ui->motionGroup->isChecked());
     Settings::values.players.SetGlobal(was_global);
@@ -584,6 +589,8 @@ void ConfigureInput::LoadConfiguration() {
 
     LoadPlayerControllerIndices();
     UpdateDockedState(handheld->IsConnected());
+    ui->checkPreferExternalPlayer1->setChecked(ControllerRouting::PreferExternal());
+    ui->checkPreferExternalPlayer1->setEnabled(true);
 
     ui->vibrationGroup->setChecked(Settings::values.vibration_enabled.GetValue());
     ui->motionGroup->setChecked(Settings::values.motion_enabled.GetValue());
@@ -619,6 +626,7 @@ void ConfigureInput::RestoreDefaults() {
 
     ui->radioDocked->setChecked(true);
     ui->radioUndocked->setChecked(false);
+    ui->checkPreferExternalPlayer1->setChecked(true);
     ui->vibrationGroup->setChecked(true);
     ui->motionGroup->setChecked(true);
 }
