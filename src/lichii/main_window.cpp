@@ -49,6 +49,8 @@
 #include "common/fs/ryujinx_compat.h"
 #include "main_window.h"
 #include "lichii/controller_routing.h"
+#include "lichii/handheld_profiles.h"
+#include "lichii/hardware_diagnostics.h"
 #include "network/network.h"
 #include "qt_common/discord/discord.h"
 #include "ui_main.h"
@@ -1776,6 +1778,14 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     ConnectWidgetEvents();
 
     QtCommon::SetupHID();
+    // A detected handheld default is applied only on genuine first setup,
+    // never to an established user configuration.
+    QString odin_handheld_preset_status;
+    if (HandheldProfiles::MaybeApplyFirstLaunch(first_start, &odin_handheld_preset_status)) {
+        Settings::UpdateGPUAccuracy();
+        QtCommon::system->ApplySettings();
+        config->SaveAllValues();
+    }
     // Preserve validated Odin idle-only P1/P2 routing. Active games are never remapped.
     auto* odin_controller_timer = new QTimer(this);
     odin_controller_timer->setInterval(2500);
@@ -2020,6 +2030,136 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         VkDeviceInfo::PopulateRecords(vk_device_records, this->window()->windowHandle());
 #endif
     }
+
+    // STARTUP_HARDWARE_DIAGNOSTICS_V1: collect once after the UI and input backends
+    // have initialized. Never block boot with external commands or a modal dialog.
+    const auto detect_hardware = [this]() {
+        const auto report = HardwareDiagnostics::Collect(vk_device_records, *input_subsystem);
+        HardwareDiagnostics::SaveReport(report);  // Best effort; unavailable data is nonfatal.
+        return HardwareDiagnostics::FormatReport(report);
+    };
+    QTimer::singleShot(0, this, [detect_hardware]() { detect_hardware(); });
+
+    auto* hardware_action = ui->menu_Help->addAction(
+        tr("Hardware & Controller Diagnostics..."));
+    connect(hardware_action, &QAction::triggered, this, [this, detect_hardware]() {
+        auto* dialog = new QDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(tr("Hardware & Controller Diagnostics"));
+        dialog->resize(850, 610);
+        auto* layout = new QVBoxLayout(dialog);
+        auto* report_text = new QPlainTextEdit(dialog);
+        report_text->setReadOnly(true);
+        report_text->setPlainText(detect_hardware());
+        layout->addWidget(report_text);
+        // CONTROLLER_ASSIGNMENT_UI_V1: Player 1 priority is configured in
+        // Emulation -> Configure -> Controls, above the Docked/Handheld options.
+        auto* automatic = new QCheckBox(
+            tr("Automatically assign controller players when Lichii is idle"), dialog);
+        automatic->setChecked(ControllerRouting::AutomaticEnabled());
+        layout->addWidget(automatic);
+        auto* apply_routing = new QPushButton(tr("Apply player assignments now"), dialog);
+        layout->addWidget(apply_routing);
+        auto* save_handheld_preset = new QPushButton(
+            tr("Save current settings as detected handheld default..."), dialog);
+        layout->addWidget(save_handheld_preset);
+        const auto refresh_report = [report_text, detect_hardware]() {
+            report_text->setPlainText(detect_hardware());
+        };
+        connect(automatic, &QCheckBox::toggled, dialog,
+                [this, automatic, refresh_report](bool enabled) {
+                    if (enabled && QMessageBox::question(
+                        this, tr("Automatic controller assignment"),
+                        tr("Enable automatic player assignment? This can replace Player 1 and "
+                           "Player 2 controller mappings when no game is running. Existing "
+                           "manual mappings are otherwise preserved."),
+                        QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+                        QSignalBlocker block(automatic);
+                        automatic->setChecked(false);
+                        return;
+                    }
+                    ControllerRouting::SetAutomaticEnabled(enabled);
+                    if (enabled)
+                        ControllerRouting::AllowExplicitRemap();
+                    refresh_report();
+                });
+        connect(save_handheld_preset, &QPushButton::clicked, dialog,
+                [this, refresh_report]() {
+                    if (emulation_running || boot_in_progress) {
+                        QMessageBox::information(this, tr("Handheld default"),
+                            tr("Finish the active game before saving a default configuration."));
+                        return;
+                    }
+                    const auto info = HandheldProfiles::Detect();
+                    if (info.value(QStringLiteral("status")).toString() !=
+                        QStringLiteral("exact-variant")) {
+                        QMessageBox::warning(this, tr("Handheld default"),
+                            tr("Could not identify this handheld model confidently. "
+                               "No preset was saved."));
+                        return;
+                    }
+                    if (QMessageBox::question(
+                            this, tr("Save handheld default"),
+                            tr("Save the current global performance settings as the default "
+                               "for %1 %2? It will be applied only at first setup or on "
+                               "the next launch after Reset to Defaults. Controller button "
+                               "mappings, Steam data, keys and games are excluded.")
+                                .arg(info.value(QStringLiteral("handheld")).toString(),
+                                     info.value(QStringLiteral("model")).toString()),
+                            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+                        QMessageBox::Yes)
+                        return;
+                    QString outcome;
+                    const bool saved = HandheldProfiles::SaveCurrentAsDefault(&outcome);
+                    if (saved)
+                        QMessageBox::information(this, tr("Handheld default saved"), outcome);
+                    else
+                        QMessageBox::warning(this, tr("Handheld default not saved"), outcome);
+                    refresh_report();
+                });
+        connect(apply_routing, &QPushButton::clicked, dialog,
+                [this, refresh_report]() {
+                    if (emulation_running || boot_in_progress) {
+                        QMessageBox::information(this, tr("Controller assignment"),
+                            tr("Finish the active game before changing player mappings."));
+                        return;
+                    }
+                    if (QMessageBox::question(
+                            this, tr("Apply controller assignment"),
+                            tr("Replace current Player 1 and Player 2 controller mappings "
+                               "using the detected devices?"),
+                            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+                        QMessageBox::Yes)
+                        return;
+                    ControllerRouting::SetAutomaticEnabled(true);
+                    ControllerRouting::AllowExplicitRemap();
+                    QString outcome;
+                    const bool changed =
+                        ControllerRouting::MaybeApply(*input_subsystem, *QtCommon::system, &outcome);
+                    if (changed) {
+                        config->SaveAllValues();
+                        controller_dialog->refreshConfiguration();
+                        ControllerRouting::RecordAutomaticBaseline();
+                    }
+                    QMessageBox::information(this, tr("Controller assignment"), outcome);
+                    refresh_report();
+                });
+        auto* buttons = new QHBoxLayout();
+        auto* refresh = new QPushButton(tr("Rescan"), dialog);
+        auto* copy = new QPushButton(tr("Copy report"), dialog);
+        auto* close = new QPushButton(tr("Close"), dialog);
+        buttons->addWidget(refresh);
+        buttons->addWidget(copy);
+        buttons->addStretch();
+        buttons->addWidget(close);
+        layout->addLayout(buttons);
+        connect(refresh, &QPushButton::clicked, dialog, refresh_report);
+        connect(copy, &QPushButton::clicked, dialog, [report_text]() {
+            QGuiApplication::clipboard()->setText(report_text->toPlainText());
+        });
+        connect(close, &QPushButton::clicked, dialog, &QDialog::accept);
+        dialog->show();
+    });
 
     if (controller_startup) {
         startup_navigation(false);
