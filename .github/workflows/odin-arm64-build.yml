@@ -23,6 +23,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0  # Needed for pinned build-817 ancestry check
 
       - name: Verify ARM64 runner and official 817 ancestry
         shell: bash
