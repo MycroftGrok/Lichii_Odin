@@ -110,6 +110,21 @@
    </item>
    <item alignment="Qt::AlignVCenter">
     <widget class="QWidget" name="consoleInputSettings" native="true">
+     <layout class="QVBoxLayout" name="controllerFooterVerticalLayout">
+      <property name="spacing"><number>4</number></property>
+      <property name="leftMargin"><number>0</number></property>
+      <property name="topMargin"><number>0</number></property>
+      <property name="rightMargin"><number>0</number></property>
+      <property name="bottomMargin"><number>0</number></property>
+      <item alignment="Qt::AlignLeft">
+       <widget class="QCheckBox" name="checkPreferExternalPlayer1">
+        <property name="text"><string>Prefer external controller for Player 1</string></property>
+        <property name="toolTip"><string>ON: external controller takes Player 1 and a second external takes Player 2; the built-in stays unassigned. OFF: built-in is Player 1 and first external may take Player 2. Built-in never becomes Player 2. No automatic mapping during gameplay.</string></property>
+        <property name="checked"><bool>true</bool></property>
+        <property name="enabled"><bool>true</bool></property>
+       </widget>
+      </item>
+      <item>
      <layout class="QHBoxLayout" name="consoleInputSettingsLayout">
       <property name="spacing"><number>10</number></property>
       <property name="leftMargin"><number>0</number></property>
@@ -384,6 +399,8 @@
         <property name="text"><string>Clear</string></property>
         <property name="pill" stdset="0"><string notr="true">ghost</string></property>
        </widget>
+      </item>
+     </layout>
       </item>
      </layout>
     </widget>
