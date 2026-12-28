@@ -17,6 +17,7 @@
 #include <tuple>
 #include <utility>
 #include <QSysInfo>
+#include <QCoreApplication>
 #include <QTimer>
 #include <QAction>
 #include <QApplication>
@@ -617,6 +618,23 @@ bool WriteNextendoProfile(Service::Account::ProfileManager& manager, const Commo
 
 } // namespace
 
+// Steam helpers travel with the AppImage/tar.gz, but the existing user tools
+// remain available as fallback for older Lichii installations.
+#if defined(__linux__)
+static QString OdinSteamToolPath(const QString& name) {
+    const QString base = QCoreApplication::applicationDirPath();
+    const QStringList candidates{
+        QDir(base).filePath(QStringLiteral("../share/lichii/tools/") + name),
+        QDir::homePath() + QStringLiteral("/.local/share/lichii/tools/") + name,
+        QDir::homePath() + QStringLiteral("/Applications/Lichii/source/scripts/") + name,
+    };
+    for (const QString& path : candidates) {
+        if (QFileInfo(path).isFile()) return path;
+    }
+    return {};
+}
+#endif
+
 MainWindow::MainWindow(bool has_broken_vulkan)
     : ui{std::make_unique<Ui::MainWindow>()},
       input_subsystem{std::make_shared<InputCommon::InputSubsystem>()}, user_data_migrator{this} {
@@ -668,12 +686,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
                                       const QString& mode) {
         auto* action = destination->addAction(title);
         connect(action, &QAction::triggered, this, [this, mode, steam_menu, view_latest_log, manual_artwork_action]() {
-            QString helper = QDir::homePath() +
-                             QStringLiteral("/.local/share/lichii/tools/steam-integration.py");
-            if (!QFileInfo::exists(helper)) {
-                helper = QDir::homePath() +
-                         QStringLiteral("/Applications/Lichii/source/scripts/steam-integration.py");
-            }
+            QString helper = OdinSteamToolPath(QStringLiteral("steam-integration.py"));
             if (!QFileInfo::exists(helper)) {
                 QMessageBox::warning(this, tr("Steam Integration"),
                                      tr("Steam integration is not installed. Update your Odin fork "
@@ -780,8 +793,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
             connect(close_button, &QPushButton::clicked, dialog, &QDialog::accept);
             const QString latest_log = QDir::homePath() +
                 QStringLiteral("/.local/share/lichii/logs/steam-integration-latest.log");
-            const QString dashboard_helper = QDir::homePath() +
-                QStringLiteral("/Applications/Lichii/source/scripts/steam_dashboard.py");
+            const QString dashboard_helper = OdinSteamToolPath(QStringLiteral("steam_dashboard.py"));
             connect(copy_log_button, &QPushButton::clicked, dialog, [dialog, latest_log]() {
                 QFile file(latest_log);
                 if (!file.open(QIODevice::ReadOnly)) {
@@ -966,8 +978,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
             [this, manual_artwork_action]() {
         const bool latest_only = manual_artwork_action->property("lichiiLatestOnly").toBool();
         manual_artwork_action->setProperty("lichiiLatestOnly", false);
-        const QString helper = QDir::homePath() + QStringLiteral(
-            "/Applications/Lichii/source/scripts/steam_artwork_manual.py");
+        const QString helper = OdinSteamToolPath(QStringLiteral("steam_artwork_manual.py"));
         if (!QFileInfo(helper).isFile()) {
             QMessageBox::warning(this, tr("Manual Steam artwork"),
                 tr("Manual artwork helper is not installed. No changes made."));
@@ -1159,8 +1170,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         connect(action, &QAction::triggered, this, [this, title, script, args]() {
             QProcess report;
             report.start(QStringLiteral("python3"),
-                         QStringList{QDir::homePath() +
-                             QStringLiteral("/Applications/Lichii/source/scripts/") + script} + args);
+                         QStringList{OdinSteamToolPath(script)} + args);
             if (!report.waitForFinished(20000) || report.exitCode() != 0) {
                 QMessageBox::warning(this, title,
                     QString::fromUtf8(report.readAllStandardError()).trimmed());
@@ -1199,8 +1209,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     auto* manage_duplicates = scrape_menu->addAction(
         tr("Manage duplicate Lichii shortcuts..."));
     connect(manage_duplicates, &QAction::triggered, this, [this]() {
-        const QString script = QDir::homePath() +
-            QStringLiteral("/Applications/Lichii/source/scripts/steam_duplicate_manager.py");
+        const QString script = OdinSteamToolPath(QStringLiteral("steam_duplicate_manager.py"));
         if (!QFileInfo(script).isFile()) {
             QMessageBox::warning(this, tr("Duplicate Game Manager"),
                                  tr("Duplicate inspector missing. No changes made."));
@@ -1371,8 +1380,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
                                      tr("Choose a valid keeper shortcut first."));
                 return;
             }
-            const QString helper = QDir::homePath() + QStringLiteral(
-                "/Applications/Lichii/source/scripts/steam_duplicate_apply.py");
+            const QString helper = OdinSteamToolPath(QStringLiteral("steam_duplicate_apply.py"));
             if (!QFileInfo(helper).isFile()) {
                 QMessageBox::warning(dialog, tr("Duplicate Game Manager"),
                                      tr("Guarded cleanup helper missing. Nothing changed."));
@@ -1476,8 +1484,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     // LICHII_UNDO_MENU_V1: guarded by manifest + current Steam-file hashes.
     auto* undo_action = config_menu->addAction(tr("Preview / undo last Lichii Steam change..."));
     connect(undo_action, &QAction::triggered, this, [this]() {
-        const QString script = QDir::homePath() +
-            QStringLiteral("/Applications/Lichii/source/scripts/steam_undo.py");
+        const QString script = OdinSteamToolPath(QStringLiteral("steam_undo.py"));
         QProcess preview;
         preview.start(QStringLiteral("python3"), QStringList{script});
         if (!preview.waitForFinished(10000) || preview.exitCode() != 0) {
@@ -1510,12 +1517,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     auto* choose_artwork = scrape_menu->addAction(
         tr("Choose artwork edition for ambiguous games..."));
     connect(choose_artwork, &QAction::triggered, this, [this]() {
-        QString helper = QDir::homePath() +
-                         QStringLiteral("/.local/share/lichii/tools/steam-integration.py");
-        if (!QFileInfo::exists(helper)) {
-            helper = QDir::homePath() +
-                     QStringLiteral("/Applications/Lichii/source/scripts/steam-integration.py");
-        }
+        QString helper = OdinSteamToolPath(QStringLiteral("steam-integration.py"));
         if (!QFileInfo::exists(helper)) {
             QMessageBox::warning(this, tr("SteamGridDB artwork"),
                                  tr("Steam Integration helper not installed."));
