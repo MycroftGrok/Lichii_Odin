@@ -675,6 +675,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     // Expose Steam ROM integration in the native Lichii menu bar on Linux.
     // The helper checks Steam and requests shutdown only after explicit user confirmation.
     auto* steam_menu = new QMenu(tr("Steam"), this);
+    steam_menu->setObjectName(QStringLiteral("lichiiOdinSteamMenu"));
     ui->menubar->insertMenu(ui->menu_Help->menuAction(), steam_menu);
     // STEAM_SUBMENUS_V1: each action is owned by exactly one submenu.
     auto* import_menu = steam_menu->addMenu(tr("Import"));
@@ -2720,7 +2721,7 @@ void MainWindow::InitializeWidgets() {
                                         .multiplayer = ui->menu_Multiplayer,
                                         .help = ui->menu_Help,
 #if defined(__linux__)
-                                        .steam = steam_menu,
+                                        .steam = findChild<QMenu*>(QStringLiteral("lichiiOdinSteamMenu")),
 #endif
                                         .big_picture = big_picture_action},
                                        content);
