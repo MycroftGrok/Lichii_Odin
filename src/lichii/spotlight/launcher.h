@@ -54,6 +54,8 @@ struct LauncherActions {
     QMenu* tools;
     QMenu* multiplayer;
     QMenu* help;
+    // Optional custom Steam integration menu; mirrored into Spotlight's modern toolbar.
+    QMenu* steam = nullptr;
     QAction* big_picture = nullptr;
 };
 

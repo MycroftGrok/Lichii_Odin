@@ -2719,6 +2719,9 @@ void MainWindow::InitializeWidgets() {
                                         .tools = ui->menu_Tools,
                                         .multiplayer = ui->menu_Multiplayer,
                                         .help = ui->menu_Help,
+#if defined(__linux__)
+                                        .steam = steam_menu,
+#endif
                                         .big_picture = big_picture_action},
                                        content);
     ui->horizontalLayout->addWidget(launcher);
