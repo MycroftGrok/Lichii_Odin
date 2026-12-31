@@ -23,8 +23,10 @@ class QWindow;
 
 namespace VkDeviceInfo {
 Record::Record(std::string_view name_, const std::vector<VkPresentModeKHR>& vsync_modes_,
-               bool has_broken_compute_, bool fsr4_capable_)
+               bool has_broken_compute_, bool fsr4_capable_,
+               bool integrated_gpu_, u64 local_heap_bytes_)
     : name{name_}, vsync_support{vsync_modes_}, has_broken_compute{has_broken_compute_},
+      integrated_gpu{integrated_gpu_}, local_heap_bytes{local_heap_bytes_},
       fsr4_capable{fsr4_capable_} {}
 
 Record::~Record() = default;
@@ -92,8 +94,18 @@ void PopulateRecords(std::vector<Record>& records, QWindow* window) try {
 
         name = fmt::format("{} ({})", name, driver_string);
 
-        records.push_back(
-            VkDeviceInfo::Record(name, present_modes, has_broken_compute, fsr4_capable));
+        // Report memory topology from Vulkan rather than estimating dedicated/free VRAM.
+        const bool integrated_gpu =
+            properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+        const auto heaps = physical_device.GetMemoryProperties().memoryProperties;
+        u64 local_heap_bytes = 0;
+        for (u32 heap = 0; heap < heaps.memoryHeapCount; ++heap) {
+            if ((heaps.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                local_heap_bytes += heaps.memoryHeaps[heap].size;
+            }
+        }
+        records.emplace_back(name, present_modes, has_broken_compute, fsr4_capable,
+                             integrated_gpu, local_heap_bytes);
     }
 } catch (const Vulkan::vk::Exception& exception) {
     LOG_ERROR(Frontend, "Failed to enumerate devices with error: {}", exception.what());

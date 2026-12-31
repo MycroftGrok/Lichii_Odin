@@ -343,6 +343,9 @@ add_executable(lichii
 
     data_dialog.h data_dialog.cpp
     ryujinx_dialog.h ryujinx_dialog.cpp
+    controller_routing.cpp controller_routing.h
+    handheld_profiles.cpp handheld_profiles.h handheld_catalog.qrc
+    hardware_diagnostics.cpp hardware_diagnostics.h
     main_window.h main_window.cpp main.ui
 
     configuration/system/new_user_dialog.h configuration/system/new_user_dialog.cpp configuration/system/new_user_dialog.ui

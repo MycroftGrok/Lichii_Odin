@@ -538,8 +538,23 @@ void InputSubsystem::StopMapping() const {
     impl->mapping_factory->StopMapping();
 }
 
-void InputSubsystem::PumpEvents() const {
+void InputSubsystem::PumpEvents(bool idle_rescan) const {
+#ifdef HAVE_SDL3
+    // The scoped refresh is called only by the idle controller router, not active gameplay.
+    if (idle_rescan) {
+        SDL_SetHint("LICHII_IDLE_HIDAPI_REFRESH", "1");
+    }
+#endif
     impl->PumpEvents();
+#ifdef HAVE_SDL3
+    if (idle_rescan) {
+        SDL_UpdateJoysticks();
+        SDL_PumpEvents();
+        SDL_SetHint("LICHII_IDLE_HIDAPI_REFRESH", "0");
+    }
+#else
+    (void)idle_rescan;
+#endif
 }
 
 std::string GenerateKeyboardParam(int key_code) {

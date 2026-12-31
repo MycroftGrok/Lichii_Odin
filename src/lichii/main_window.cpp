@@ -16,7 +16,28 @@
 #include <stdexcept>
 #include <tuple>
 #include <utility>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 #include <QSysInfo>
+#include <QCoreApplication>
+#include <QTimer>
+#include <QAction>
+#include <QApplication>
+#include <QFile>
+#include <QFileDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
+#include <QMenu>
+#include <QProcess>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QSaveFile>
+#include <QPixmap>
+#include <QDialog>
 #include <boost/algorithm/string/split.hpp>
 #include "common/fs/path_util.h"
 #include "common/settings.h"
@@ -33,6 +54,9 @@
 
 #include "common/fs/ryujinx_compat.h"
 #include "main_window.h"
+#include "lichii/controller_routing.h"
+#include "lichii/handheld_profiles.h"
+#include "lichii/hardware_diagnostics.h"
 #include "network/network.h"
 #include "qt_common/discord/discord.h"
 #include "ui_main.h"
@@ -607,6 +631,23 @@ bool WriteNextendoProfile(Service::Account::ProfileManager& manager, const Commo
 
 } // namespace
 
+// Steam helpers travel with the AppImage/tar.gz, but the existing user tools
+// remain available as fallback for older Lichii installations.
+#if defined(__linux__)
+static QString OdinSteamToolPath(const QString& name) {
+    const QString base = QCoreApplication::applicationDirPath();
+    const QStringList candidates{
+        QDir(base).filePath(QStringLiteral("../share/lichii/tools/") + name),
+        QDir::homePath() + QStringLiteral("/.local/share/lichii/tools/") + name,
+        QDir::homePath() + QStringLiteral("/Applications/Lichii/source/scripts/") + name,
+    };
+    for (const QString& path : candidates) {
+        if (QFileInfo(path).isFile()) return path;
+    }
+    return {};
+}
+#endif
+
 MainWindow::MainWindow(bool has_broken_vulkan)
     : ui{std::make_unique<Ui::MainWindow>()},
       input_subsystem{std::make_shared<InputCommon::InputSubsystem>()}, user_data_migrator{this} {
@@ -639,6 +680,1097 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     qApp->installEventFilter(new TextEditKeyFilter(this));
     statusBar()->hide();
 
+#if defined(__linux__)
+    // Expose Steam ROM integration in the native Lichii menu bar on Linux.
+    // The helper checks Steam and requests shutdown only after explicit user confirmation.
+    auto* steam_menu = new QMenu(tr("Steam"), this);
+    steam_menu->setObjectName(QStringLiteral("lichiiOdinSteamMenu"));
+    ui->menubar->insertMenu(ui->menu_Help->menuAction(), steam_menu);
+    // STEAM_SUBMENUS_V1: each action is owned by exactly one submenu.
+    auto* import_menu = steam_menu->addMenu(tr("Import"));
+    auto* scrape_menu = steam_menu->addMenu(tr("Scrape"));
+    auto* config_menu = steam_menu->addMenu(tr("Config"));
+    auto* reports_menu = steam_menu->addMenu(tr("Reports"));
+    // Created now so completion dialogs can open the viewer without a long
+    // output popup. The action is inserted later in its usual menu position.
+    auto* view_latest_log = new QAction(tr("View latest log..."), steam_menu);
+    auto* manual_artwork_action = new QAction(tr("Find missing artwork manually..."), steam_menu);
+    const auto add_steam_action = [this, steam_menu, view_latest_log, manual_artwork_action](
+                                      QMenu* destination, const QString& title,
+                                      const QString& mode) {
+        auto* action = destination->addAction(title);
+        connect(action, &QAction::triggered, this, [this, mode, steam_menu, view_latest_log, manual_artwork_action]() {
+            QString helper = OdinSteamToolPath(QStringLiteral("steam-integration.py"));
+            if (!QFileInfo::exists(helper)) {
+                QMessageBox::warning(this, tr("Steam Integration"),
+                                     tr("Steam integration is not installed. Update your Odin fork "
+                                        "and run scripts/install-launcher.sh."));
+                return;
+            }
+            if (mode == QStringLiteral("clear") &&
+                QMessageBox::question(
+                    this, tr("Clear Lichii ROMs from Steam"),
+                    tr("Remove all Steam shortcuts created by Lichii Steam Integration? "
+                       "Your ROMs, saved games, other Steam shortcuts and collections "
+                       "will be preserved. Steam must be completely closed."),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+                return;
+            }
+            // Steam often stays in the tray/background after closing its window.
+            // Probe the exact live processes before doing any metadata writes.
+            // A real Steam session requires an explicit user-confirmed exit.
+            QProcess status_probe;
+            status_probe.setProcessChannelMode(QProcess::MergedChannels);
+            status_probe.start(QStringLiteral("python3"),
+                               QStringList{helper, QStringLiteral("--check-steam")});
+            if (!status_probe.waitForFinished(8000) ||
+                status_probe.exitStatus() != QProcess::NormalExit) {
+                QMessageBox::warning(
+                    this, tr("Steam Integration"),
+                    tr("Could not determine whether Steam is still running. "
+                       "No Steam files were changed."));
+                return;
+            }
+            bool request_shutdown = false;
+            const int probe_exit_code = status_probe.exitCode();
+            if (probe_exit_code == 3) {
+                const QString processes =
+                    QString::fromUtf8(status_probe.readAll()).trimmed();
+                const QString prompt =
+                    tr("%1\n\nSteam may still be running in the background even though "
+                       "its window is closed.\n\n"
+                       "Request a Steam shutdown before continuing? "
+                       "This can interrupt active Steam games or downloads. "
+                       "No Steam files will be modified unless Steam has fully exited.")
+                        .arg(processes);
+                if (QMessageBox::question(
+                        this, tr("Steam is still running"), prompt,
+                        QMessageBox::Yes | QMessageBox::No,
+                        QMessageBox::No) != QMessageBox::Yes) {
+                    return;
+                }
+                request_shutdown = true;
+            } else if (probe_exit_code != 0) {
+                QMessageBox::warning(
+                    this, tr("Steam Integration"),
+                    tr("Could not verify Steam's running state:\n%1\n"
+                       "No Steam files were changed.")
+                        .arg(QString::fromUtf8(status_probe.readAll()).trimmed()));
+                return;
+            }
+            // The helper records complete output to Steam > View latest log.
+            // Keep this window compact and display only structured progress.
+            // Avoid a Cancel action: killing the helper during multi-file Steam
+            // metadata writes could leave partial collection updates.
+            auto* dialog = new QDialog(this);
+            dialog->setWindowTitle(tr("Steam Integration progress"));
+            dialog->setAttribute(Qt::WA_DeleteOnClose);
+            dialog->setWindowModality(Qt::WindowModal);
+            dialog->setWindowFlags(dialog->windowFlags() & ~Qt::WindowCloseButtonHint);
+            dialog->resize(580, 195);
+            auto* layout = new QVBoxLayout(dialog);
+            auto* phase_label = new QLabel(tr("Preparing Steam Integration..."), dialog);
+            phase_label->setTextFormat(Qt::PlainText);
+            layout->addWidget(phase_label);
+            auto* bar = new QProgressBar(dialog);
+            bar->setRange(0, 0);
+            layout->addWidget(bar);
+            auto* detail_label = new QLabel(
+                tr("Full details are available in Steam > View latest log."), dialog);
+            detail_label->setTextFormat(Qt::PlainText);
+            detail_label->setWordWrap(true);
+            layout->addWidget(detail_label);
+            // LICHII_COMPLETION_DASHBOARD_V1: statistics are hidden while working.
+            auto* completion_stats = new QPlainTextEdit(dialog);
+            completion_stats->setReadOnly(true);
+            completion_stats->setVisible(false);
+            completion_stats->setMinimumHeight(210);
+            layout->addWidget(completion_stats);
+            auto* button_row = new QHBoxLayout();
+            auto* log_button = new QPushButton(tr("View log"), dialog);
+            auto* copy_log_button = new QPushButton(tr("Copy log"), dialog);
+            auto* copy_summary_button = new QPushButton(tr("Copy summary"), dialog);
+            auto* export_button = new QPushButton(tr("Export report"), dialog);
+            auto* close_button = new QPushButton(tr("Close"), dialog);
+            log_button->setEnabled(false);
+            copy_log_button->setEnabled(false);
+            copy_summary_button->setEnabled(false);
+            export_button->setEnabled(false);
+            close_button->setEnabled(false);
+            button_row->addStretch();
+            button_row->addWidget(log_button);
+            button_row->addWidget(copy_log_button);
+            button_row->addWidget(copy_summary_button);
+            button_row->addWidget(export_button);
+            button_row->addWidget(close_button);
+            layout->addLayout(button_row);
+            connect(close_button, &QPushButton::clicked, dialog, &QDialog::accept);
+            const QString latest_log = QDir::homePath() +
+                QStringLiteral("/.local/share/lichii/logs/steam-integration-latest.log");
+            const QString dashboard_helper = OdinSteamToolPath(QStringLiteral("steam_dashboard.py"));
+            connect(copy_log_button, &QPushButton::clicked, dialog, [dialog, latest_log]() {
+                QFile file(latest_log);
+                if (!file.open(QIODevice::ReadOnly)) {
+                    QMessageBox::warning(dialog, QObject::tr("Copy log"),
+                                         QObject::tr("Could not read the integration log."));
+                    return;
+                }
+                QGuiApplication::clipboard()->setText(QString::fromUtf8(file.readAll()));
+            });
+            connect(copy_summary_button, &QPushButton::clicked, dialog, [completion_stats]() {
+                QGuiApplication::clipboard()->setText(completion_stats->toPlainText());
+            });
+            connect(export_button, &QPushButton::clicked, dialog,
+                    [dialog, dashboard_helper]() {
+                const QString target = QFileDialog::getSaveFileName(
+                    dialog, QObject::tr("Export Steam Integration report"),
+                    QDir::homePath() + QStringLiteral("/lichii-steam-report.json"),
+                    QObject::tr("JSON report (*.json);;Text report (*.txt);;CSV report (*.csv)"));
+                if (target.isEmpty()) return;
+                QProcess export_process;
+                export_process.start(QStringLiteral("python3"),
+                                     QStringList{dashboard_helper, QStringLiteral("--export"), target});
+                if (!export_process.waitForFinished(10000) || export_process.exitCode() != 0) {
+                    QMessageBox::warning(dialog, QObject::tr("Export report"),
+                        QString::fromUtf8(export_process.readAllStandardError()).trimmed());
+                }
+            });
+            connect(log_button, &QPushButton::clicked, dialog,
+                    [dialog, view_latest_log]() {
+                        dialog->accept();
+                        view_latest_log->trigger();
+                    });
+
+            QPointer<QDialog> progress_window(dialog);
+            auto* process = new QProcess(this);
+            process->setProcessChannelMode(QProcess::SeparateChannels);
+            auto pending_stdout = std::make_shared<QByteArray>();
+            connect(process, &QProcess::readyReadStandardOutput, this,
+                    [process, progress_window, pending_stdout, bar, phase_label,
+                     detail_label]() {
+                        pending_stdout->append(process->readAllStandardOutput());
+                        while (true) {
+                            const qsizetype newline = pending_stdout->indexOf('\n');
+                            if (newline < 0) {
+                                break;
+                            }
+                            const QByteArray line = pending_stdout->left(newline).trimmed();
+                            pending_stdout->remove(0, newline + 1);
+                            constexpr char prefix[] = "LICHII_PROGRESS ";
+                            if (!line.startsWith(prefix) || !progress_window) {
+                                continue;
+                            }
+                            const QJsonDocument json = QJsonDocument::fromJson(
+                                line.mid(sizeof(prefix) - 1));
+                            if (!json.isObject()) {
+                                continue;
+                            }
+                            const QJsonObject progress_data = json.object();
+                            const QString stage =
+                                progress_data.value(QStringLiteral("stage")).toString();
+                            const QString detail =
+                                progress_data.value(QStringLiteral("detail")).toString();
+                            const int current =
+                                progress_data.value(QStringLiteral("current")).toInt();
+                            const int total =
+                                progress_data.value(QStringLiteral("total")).toInt();
+                            if (stage.isEmpty()) {
+                                continue;
+                            }
+                            phase_label->setText(stage);
+                            if (total > 0 && total <= 1000000) {
+                                bar->setRange(0, total);
+                                bar->setValue(qBound(0, current, total));
+                                detail_label->setText(
+                                    QStringLiteral("%1 / %2%3")
+                                        .arg(qBound(0, current, total))
+                                        .arg(total)
+                                        .arg(detail.isEmpty() ? QString() :
+                                             QStringLiteral(" - ") + detail));
+                            } else {
+                                bar->setRange(0, 0);
+                                detail_label->setText(
+                                    detail.isEmpty()
+                                        ? QStringLiteral("Working...")
+                                        : detail);
+                            }
+                        }
+                        if (pending_stdout->size() > 65536) {
+                            pending_stdout->clear();
+                        }
+                    });
+            // Drain stderr so the helper cannot block on a full process pipe.
+            // It is already included in the automatically saved Python log.
+            connect(process, &QProcess::readyReadStandardError, process,
+                    [process]() { process->readAllStandardError(); });
+            const auto finish = [steam_menu, progress_window, bar, phase_label,
+                                 detail_label, log_button, copy_log_button,
+                                 copy_summary_button, export_button, close_button,
+                                 completion_stats, dashboard_helper](
+                                    bool success, const QString& failure) {
+                steam_menu->setEnabled(true);
+                if (!progress_window) {
+                    return;
+                }
+                bar->setRange(0, 1);
+                bar->setValue(success ? 1 : 0);
+                phase_label->setText(
+                    success ? QStringLiteral("Steam Integration finished")
+                            : QStringLiteral("Steam Integration failed"));
+                detail_label->setText(
+                    success ? QStringLiteral("Completed. Open the log for details.")
+                            : failure.isEmpty()
+                                  ? QStringLiteral("Open the log for error details.")
+                                  : failure);
+                // Hide the progress bar; show statistics only after completion.
+                bar->setVisible(false);
+                completion_stats->setVisible(true);
+                progress_window->resize(760, 390);
+                QProcess summary;
+                summary.start(QStringLiteral("python3"),
+                              QStringList{dashboard_helper, QStringLiteral("--summary")});
+                const bool summary_ok = summary.waitForFinished(10000) &&
+                    summary.exitStatus() == QProcess::NormalExit && summary.exitCode() == 0;
+                completion_stats->setPlainText(summary_ok
+                    ? QString::fromUtf8(summary.readAllStandardOutput())
+                    : QStringLiteral("No completed-operation statistics available. "
+                                     "Use View log for details."));
+                log_button->setEnabled(true);
+                copy_log_button->setEnabled(QFileInfo::exists(
+                    QDir::homePath() + QStringLiteral("/.local/share/lichii/logs/steam-integration-latest.log")));
+                copy_summary_button->setEnabled(summary_ok);
+                export_button->setEnabled(summary_ok);
+                close_button->setEnabled(true);
+            };
+            connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                    this, [this, process, finish, mode, manual_artwork_action](int exit_code,
+                        QProcess::ExitStatus exit_status) {
+                        const bool ok = exit_status == QProcess::NormalExit && exit_code == 0;
+                        finish(ok, {});
+                        if (ok && (mode == QStringLiteral("artwork") ||
+                                   mode == QStringLiteral("all") ||
+                                   mode == QStringLiteral("switch") ||
+                                   mode == QStringLiteral("switch2"))) {
+                            QMetaObject::invokeMethod(this, [manual_artwork_action]() {
+                                manual_artwork_action->setProperty("lichiiLatestOnly", true);
+                                manual_artwork_action->trigger();
+                            }, Qt::QueuedConnection);
+                        }
+                        process->deleteLater();
+                    });
+            connect(process, &QProcess::errorOccurred, this,
+                    [process, finish](QProcess::ProcessError failure) {
+                        if (failure == QProcess::FailedToStart) {
+                            finish(false, QStringLiteral("Could not launch the Steam helper."));
+                            process->deleteLater();
+                        }
+                    });
+            steam_menu->setEnabled(false);
+            dialog->show();
+            QStringList args{helper, QStringLiteral("--mode"),
+                             mode == QStringLiteral("retry-artwork")
+                               ? QStringLiteral("artwork") : mode};
+            if (mode == QStringLiteral("retry-artwork")) {
+                args << QStringLiteral("--retry-failed");
+            }
+            if (mode == QStringLiteral("clear")) {
+                args << QStringLiteral("--yes");
+            }
+            if (request_shutdown) {
+                args << QStringLiteral("--shutdown-steam");
+            }
+            process->start(QStringLiteral("python3"), args);
+        });
+    };
+    add_steam_action(import_menu, tr("Import Switch roms to Steam"), QStringLiteral("switch"));
+    add_steam_action(import_menu, tr("Import Switch 2 roms to Steam"), QStringLiteral("switch2"));
+    add_steam_action(import_menu, tr("Import all roms to Steam"), QStringLiteral("all"));
+    add_steam_action(scrape_menu, tr("Scrape missing Steam artwork"), QStringLiteral("artwork"));
+    scrape_menu->addAction(manual_artwork_action);
+    // LICHII_MANUAL_ARTWORK_FALLBACK_V1: only after all normal scraping yields zero art.
+    connect(manual_artwork_action, &QAction::triggered, this,
+            [this, manual_artwork_action]() {
+        const bool latest_only = manual_artwork_action->property("lichiiLatestOnly").toBool();
+        manual_artwork_action->setProperty("lichiiLatestOnly", false);
+        const QString helper = OdinSteamToolPath(QStringLiteral("steam_artwork_manual.py"));
+        if (!QFileInfo(helper).isFile()) {
+            QMessageBox::warning(this, tr("Manual Steam artwork"),
+                tr("Manual artwork helper is not installed. No changes made."));
+            return;
+        }
+        // Run a JSON helper with explicit bounded timeouts; never pass a shell command.
+        const auto invoke = [helper](const QStringList& args, int timeout,
+                                      QJsonDocument& doc, QString& error) -> bool {
+            QProcess cmd;
+            cmd.start(QStringLiteral("python3"), QStringList{helper} + args);
+            if (!cmd.waitForFinished(timeout) ||
+                cmd.exitStatus() != QProcess::NormalExit || cmd.exitCode() != 0) {
+                error = QString::fromUtf8(cmd.readAllStandardError()).trimmed();
+                if (error.isEmpty()) error = QStringLiteral("Manual artwork helper failed or timed out.");
+                return false;
+            }
+            QJsonParseError parse_error;
+            doc = QJsonDocument::fromJson(cmd.readAllStandardOutput(), &parse_error);
+            if (parse_error.error != QJsonParseError::NoError) {
+                error = QStringLiteral("Manual artwork helper returned invalid JSON.");
+                return false;
+            }
+            return true;
+        };
+        QJsonDocument queue_doc;
+        QString error;
+        QStringList args{QStringLiteral("--queue")};
+        if (latest_only) args << QStringLiteral("--only-latest");
+        if (!invoke(args, 20000, queue_doc, error) || !queue_doc.isArray()) {
+            if (error.isEmpty()) error = tr("Could not read the manual artwork queue.");
+            QMessageBox::warning(this, tr("Manual Steam artwork"), error);
+            return;
+        }
+        const QJsonArray queue = queue_doc.array();
+        if (queue.isEmpty()) {
+            if (!latest_only) {
+                QMessageBox::information(this, tr("Manual Steam artwork"),
+                    tr("All visible Lichii games have at least one artwork image. "
+                       "No manual fallback is needed."));
+            }
+            return;
+        }
+        QStringList titles;
+        for (const QJsonValue& item : queue) {
+            const QJsonObject game = item.toObject();
+            titles << QStringLiteral("%1 [Steam AppID %2]")
+                .arg(game.value(QStringLiteral("title")).toString())
+                .arg(static_cast<quint64>(game.value(QStringLiteral("appid")).toDouble()));
+        }
+        bool accepted = false;
+        const QString game_label = QInputDialog::getItem(
+            this, tr("Manual artwork needed"),
+            tr("The automatic artwork methods found no usable image for these games.\n"
+               "Choose one to search manually (Cancel skips this time):"),
+            titles, 0, false, &accepted);
+        if (!accepted) return;
+        const int game_index = titles.indexOf(game_label);
+        if (game_index < 0) return;
+        const QJsonObject selected_game = queue.at(game_index).toObject();
+        const quint64 appid = static_cast<quint64>(
+            selected_game.value(QStringLiteral("appid")).toDouble());
+        QString initial = selected_game.value(QStringLiteral("suggestion")).toString();
+        while (true) {
+            const QString query = QInputDialog::getText(
+                this, tr("Search SteamGridDB manually"),
+                tr("Search for %1. You can change the title or use a shorter name:")
+                    .arg(selected_game.value(QStringLiteral("title")).toString()),
+                QLineEdit::Normal, initial, &accepted).trimmed();
+            if (!accepted) return;
+            if (query.size() < 2 || query.size() > 120) {
+                QMessageBox::warning(this, tr("Manual Steam artwork"),
+                                     tr("Enter a search phrase of 2–120 characters."));
+                continue;
+            }
+            initial = query;
+            const QStringList context{QStringLiteral("--appid"), QString::number(appid),
+                                      QStringLiteral("--query"), query};
+            QJsonDocument matches_doc;
+            if (!invoke(QStringList{QStringLiteral("--search")} + context,
+                        50000, matches_doc, error) || !matches_doc.isArray()) {
+                QMessageBox::warning(this, tr("SteamGridDB search"), error);
+                continue;
+            }
+            const QJsonArray matches = matches_doc.array();
+            if (matches.isEmpty()) {
+                QMessageBox::information(this, tr("SteamGridDB search"),
+                    tr("No results for that search. Try another title or Cancel to skip."));
+                continue;
+            }
+            QStringList match_labels;
+            for (const QJsonValue& item : matches) {
+                const QJsonObject candidate = item.toObject();
+                const QJsonValue year = candidate.value(QStringLiteral("year"));
+                const QString year_text = year.isDouble()
+                    ? QStringLiteral(" (%1)").arg(year.toInt()) : QString();
+                match_labels << QStringLiteral("%1%2 — SteamGridDB ID %3")
+                    .arg(candidate.value(QStringLiteral("name")).toString(), year_text)
+                    .arg(candidate.value(QStringLiteral("id")).toInt());
+            }
+            const QString match_label = QInputDialog::getItem(
+                this, tr("Choose SteamGridDB game"),
+                tr("Choose the correct game and release to preview its artwork:"),
+                match_labels, 0, false, &accepted);
+            if (!accepted) return;
+            const int match_index = match_labels.indexOf(match_label);
+            if (match_index < 0) continue;
+            const QJsonObject match = matches.at(match_index).toObject();
+            const int game_id = match.value(QStringLiteral("id")).toInt();
+            const QStringList selection = context + QStringList{
+                QStringLiteral("--game-id"), QString::number(game_id)};
+            QJsonDocument preview_doc;
+            if (!invoke(QStringList{QStringLiteral("--preview")} + selection,
+                        150000, preview_doc, error) || !preview_doc.isArray()) {
+                QMessageBox::warning(this, tr("SteamGridDB preview"), error);
+                continue;
+            }
+            if (preview_doc.array().isEmpty()) {
+                QMessageBox::information(this, tr("SteamGridDB preview"),
+                    tr("No usable images found for this candidate. Try another game or search."));
+                continue;
+            }
+            QDialog preview(this);
+            preview.setWindowTitle(tr("Preview Steam artwork — %1")
+                .arg(match.value(QStringLiteral("name")).toString()));
+            auto* layout = new QVBoxLayout(&preview);
+            auto* instruction = new QLabel(tr(
+                "These are previews. Existing custom Steam artwork will never be overwritten.\n"
+                "Applying will download missing artwork only. Steam must be closed."), &preview);
+            instruction->setWordWrap(true);
+            layout->addWidget(instruction);
+            auto* gallery = new QHBoxLayout();
+            for (const QJsonValue& item : preview_doc.array()) {
+                const QJsonObject image_item = item.toObject();
+                QPixmap pix(image_item.value(QStringLiteral("file")).toString());
+                if (pix.isNull()) continue;
+                auto* cell = new QVBoxLayout();
+                auto* image_label = new QLabel(&preview);
+                image_label->setPixmap(pix.scaled(150, 160, Qt::KeepAspectRatio,
+                                                  Qt::SmoothTransformation));
+                image_label->setAlignment(Qt::AlignCenter);
+                cell->addWidget(image_label);
+                auto* type_label = new QLabel(image_item.value(QStringLiteral("type")).toString(),
+                                               &preview);
+                type_label->setWordWrap(true);
+                type_label->setAlignment(Qt::AlignCenter);
+                cell->addWidget(type_label);
+                gallery->addLayout(cell);
+            }
+            layout->addLayout(gallery);
+            auto* actions = new QHBoxLayout();
+            auto* apply = new QPushButton(tr("Install missing artwork"), &preview);
+            auto* cancel = new QPushButton(tr("Choose another result"), &preview);
+            actions->addStretch();
+            actions->addWidget(cancel);
+            actions->addWidget(apply);
+            layout->addLayout(actions);
+            connect(cancel, &QPushButton::clicked, &preview, &QDialog::reject);
+            connect(apply, &QPushButton::clicked, &preview, &QDialog::accept);
+            if (preview.exec() != QDialog::Accepted) continue;
+            // Backend independently verifies current AppID, game search match,
+            // missing artwork, Steam shutdown, and preserves existing files.
+            QJsonDocument result_doc;
+            if (!invoke(QStringList{QStringLiteral("--apply")} + selection +
+                        QStringList{QStringLiteral("--confirm"),
+                                    QStringLiteral("INSTALL-MISSING-ARTWORK")},
+                        180000, result_doc, error) || !result_doc.isObject()) {
+                QMessageBox::warning(this, tr("Manual Steam artwork"),
+                    tr("Artwork installation did not complete:\n%1\n"
+                       "No existing artwork was removed. Close Steam and retry if necessary.")
+                        .arg(error));
+                return;
+            }
+            const QJsonObject result = result_doc.object();
+            QMessageBox::information(this, tr("Manual Steam artwork"),
+                tr("Installed %1 missing artwork image(s).\n"
+                   "Remaining missing types: %2.\n\n"
+                   "No existing artwork or ROMs were overwritten.")
+                    .arg(result.value(QStringLiteral("installed")).toInt())
+                    .arg(result.value(QStringLiteral("missing")).toInt()));
+            return;
+        }
+    });
+
+    // LICHII_DIAGNOSTICS_MENU_V1
+    add_steam_action(scrape_menu, tr("Retry failed artwork only"), QStringLiteral("retry-artwork"));
+    const auto show_readonly_report = [this](QMenu* destination, const QString& title,
+                                           const QString& script, const QStringList& args) {
+        auto* action = destination->addAction(title);
+        connect(action, &QAction::triggered, this, [this, title, script, args]() {
+            QProcess report;
+            report.start(QStringLiteral("python3"),
+                         QStringList{OdinSteamToolPath(script)} + args);
+            if (!report.waitForFinished(20000) || report.exitCode() != 0) {
+                QMessageBox::warning(this, title,
+                    QString::fromUtf8(report.readAllStandardError()).trimmed());
+                return;
+            }
+            auto* result = new QDialog(this);
+            result->setAttribute(Qt::WA_DeleteOnClose);
+            result->setWindowTitle(title);
+            result->resize(760, 490);
+            auto* layout = new QVBoxLayout(result);
+            auto* output = new QPlainTextEdit(result);
+            output->setReadOnly(true);
+            output->setPlainText(QString::fromUtf8(report.readAllStandardOutput()));
+            layout->addWidget(output);
+            auto* buttons = new QHBoxLayout();
+            auto* copy = new QPushButton(tr("Copy report"), result);
+            auto* close = new QPushButton(tr("Close"), result);
+            buttons->addStretch();
+            buttons->addWidget(copy);
+            buttons->addWidget(close);
+            layout->addLayout(buttons);
+            connect(copy, &QPushButton::clicked, result, [output]() {
+                QGuiApplication::clipboard()->setText(output->toPlainText());
+            });
+            connect(close, &QPushButton::clicked, result, &QDialog::accept);
+            result->show();
+        });
+    };
+    show_readonly_report(reports_menu, tr("Review skipped or unmatched games..."),
+                         QStringLiteral("steam_dashboard.py"),
+                         QStringList{QStringLiteral("--missing")});
+    show_readonly_report(scrape_menu, tr("Detect duplicate Lichii shortcuts..."),
+                         QStringLiteral("steam_library_tools.py"),
+                         QStringList{QStringLiteral("--duplicates")});
+    // LICHII_DUPLICATE_CHOOSER_V1: Read-only keeper selection; no Steam writes.
+    auto* manage_duplicates = scrape_menu->addAction(
+        tr("Manage duplicate Lichii shortcuts..."));
+    connect(manage_duplicates, &QAction::triggered, this, [this]() {
+        const QString script = OdinSteamToolPath(QStringLiteral("steam_duplicate_manager.py"));
+        if (!QFileInfo(script).isFile()) {
+            QMessageBox::warning(this, tr("Duplicate Game Manager"),
+                                 tr("Duplicate inspector missing. No changes made."));
+            return;
+        }
+        QProcess report_process;
+        report_process.start(QStringLiteral("python3"),
+                             QStringList{script, QStringLiteral("--json")});
+        if (!report_process.waitForFinished(20000) ||
+            report_process.exitStatus() != QProcess::NormalExit ||
+            report_process.exitCode() != 0) {
+            QMessageBox::warning(this, tr("Duplicate Game Manager"),
+                tr("Read-only Steam inspection failed:\n%1")
+                    .arg(QString::fromUtf8(report_process.readAllStandardError()).trimmed()));
+            return;
+        }
+        QJsonParseError report_error;
+        const QJsonDocument report_doc = QJsonDocument::fromJson(
+            report_process.readAllStandardOutput(), &report_error);
+        if (report_error.error != QJsonParseError::NoError || !report_doc.isObject() ||
+            !report_doc.object().value(QStringLiteral("groups")).isArray()) {
+            QMessageBox::warning(this, tr("Duplicate Game Manager"),
+                                 tr("Invalid duplicate report. No changes made."));
+            return;
+        }
+        const QJsonObject report_data = report_doc.object();
+        const QJsonArray groups = report_data.value(QStringLiteral("groups")).toArray();
+        if (groups.isEmpty()) {
+            QMessageBox::information(this, tr("Duplicate Game Manager"),
+                tr("No duplicate Lichii-managed ROM shortcuts detected.\n\n"
+                   "Managed shortcuts: %1\nTotal Steam shortcuts: %2\n\n"
+                   "No Steam files were changed.")
+                    .arg(report_data.value(QStringLiteral("lichii_managed_shortcuts")).toInt())
+                    .arg(report_data.value(QStringLiteral("total_steam_shortcuts")).toInt()));
+            return;
+        }
+
+        auto* dialog = new QDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(tr("Lichii Duplicate Game Manager"));
+        dialog->resize(800, 550);
+        auto* layout = new QVBoxLayout(dialog);
+        auto* notice = new QLabel(
+            tr("Select a ROM and the Steam shortcut to KEEP. This is a preview; "
+               "no duplicates, artwork, or collections will be changed."), dialog);
+        notice->setWordWrap(true);
+        layout->addWidget(notice);
+        layout->addWidget(new QLabel(tr("Duplicate ROM:"), dialog));
+        auto* group_picker = new QComboBox(dialog);
+        layout->addWidget(group_picker);
+        layout->addWidget(new QLabel(tr("Keep this Steam shortcut:"), dialog));
+        auto* keep_picker = new QComboBox(dialog);
+        layout->addWidget(keep_picker);
+        auto* plan_text = new QPlainTextEdit(dialog);
+        plan_text->setReadOnly(true);
+        layout->addWidget(plan_text, 1);
+        auto* buttons = new QHBoxLayout();
+        auto* copy_button = new QPushButton(tr("Copy preview"), dialog);
+        auto* guarded_apply_button = new QPushButton(tr("Remove duplicate shortcuts..."), dialog);
+        auto* close_button = new QPushButton(tr("Close"), dialog);
+        buttons->addStretch();
+        buttons->addWidget(copy_button);
+        buttons->addWidget(guarded_apply_button);
+        buttons->addWidget(close_button);
+        layout->addLayout(buttons);
+
+        for (const QJsonValue& item : groups) {
+            const QJsonObject group = item.toObject();
+            const QString rom = group.value(QStringLiteral("rom_path")).toString();
+            group_picker->addItem(QFileInfo(rom).fileName() + QStringLiteral("  —  ") + rom);
+        }
+        const auto fill_keepers = [groups, group_picker, keep_picker]() {
+            keep_picker->blockSignals(true);
+            keep_picker->clear();
+            const int index = group_picker->currentIndex();
+            if (index >= 0 && index < groups.size()) {
+                const QJsonArray shortcuts = groups.at(index).toObject()
+                                                 .value(QStringLiteral("shortcuts")).toArray();
+                for (const QJsonValue& item : shortcuts) {
+                    const QJsonObject entry = item.toObject();
+                    const auto appid = static_cast<quint64>(
+                        entry.value(QStringLiteral("appid")).toDouble());
+                    const QString label = QStringLiteral("%1 — AppID %2 — Artwork %3/5")
+                        .arg(entry.value(QStringLiteral("name")).toString())
+                        .arg(appid)
+                        .arg(entry.value(QStringLiteral("artwork_types_present")).toInt());
+                    keep_picker->addItem(label, QVariant::fromValue(appid));
+                }
+            }
+            keep_picker->blockSignals(false);
+        };
+        const auto update_preview = [script, keep_picker, plan_text]() {
+            const auto appid = keep_picker->currentData().toULongLong();
+            if (appid == 0) {
+                plan_text->setPlainText(QObject::tr("No valid Steam AppID to preview."));
+                return;
+            }
+            QProcess preview_process;
+            preview_process.start(QStringLiteral("python3"),
+                QStringList{script, QStringLiteral("--preview-keep-appid"),
+                            QString::number(appid), QStringLiteral("--json")});
+            if (!preview_process.waitForFinished(20000) ||
+                preview_process.exitStatus() != QProcess::NormalExit ||
+                preview_process.exitCode() != 0) {
+                plan_text->setPlainText(QObject::tr("Preview refused: %1")
+                    .arg(QString::fromUtf8(preview_process.readAllStandardError()).trimmed()));
+                return;
+            }
+            QJsonParseError preview_error;
+            const QJsonDocument preview_doc = QJsonDocument::fromJson(
+                preview_process.readAllStandardOutput(), &preview_error);
+            if (preview_error.error != QJsonParseError::NoError || !preview_doc.isObject()) {
+                plan_text->setPlainText(QObject::tr("Invalid preview response. No changes made."));
+                return;
+            }
+            const QJsonObject plan = preview_doc.object();
+            const QJsonObject keep = plan.value(QStringLiteral("keep")).toObject();
+            const QJsonArray remove = plan.value(QStringLiteral("would_remove")).toArray();
+            QStringList lines;
+            lines << QObject::tr("PREVIEW ONLY — NO STEAM FILES WILL BE MODIFIED")
+                  << QString()
+                  << QObject::tr("ROM: %1").arg(plan.value(QStringLiteral("rom_path")).toString())
+                  << QObject::tr("KEEP: %1 [AppID %2]")
+                         .arg(keep.value(QStringLiteral("name")).toString())
+                         .arg(static_cast<quint64>(keep.value(QStringLiteral("appid")).toDouble()))
+                  << QObject::tr("Keeper artwork: %1/5 types")
+                         .arg(keep.value(QStringLiteral("artwork_types_present")).toInt())
+                  << QString()
+                  << QObject::tr("WOULD REMOVE %1 DUPLICATE SHORTCUT(S):").arg(remove.size());
+            for (const QJsonValue& item : remove) {
+                const QJsonObject entry = item.toObject();
+                lines << QStringLiteral("  • %1 [AppID %2] — Artwork %3/5")
+                             .arg(entry.value(QStringLiteral("name")).toString())
+                             .arg(static_cast<quint64>(entry.value(QStringLiteral("appid")).toDouble()))
+                             .arg(entry.value(QStringLiteral("artwork_types_present")).toInt());
+            }
+            const QJsonArray collections = plan.value(
+                QStringLiteral("collection_names_to_review")).toArray();
+            lines << QString() << QObject::tr("Collections to review before removal:");
+            if (collections.isEmpty()) {
+                lines << QObject::tr("  (none reported)");
+            } else {
+                for (const QJsonValue& value : collections) {
+                    lines << QStringLiteral("  • ") + value.toString();
+                }
+            }
+            lines << QString() << QObject::tr(
+                "Existing custom artwork must never be overwritten. "
+                "Actual removal is DISABLED until simulated write/undo tests pass.");
+            plan_text->setPlainText(lines.join(QLatin1Char('\n')));
+        };
+        connect(group_picker, &QComboBox::currentIndexChanged, dialog,
+            [fill_keepers, update_preview](int) {
+                fill_keepers();
+                update_preview();
+            });
+        connect(keep_picker, &QComboBox::currentIndexChanged, dialog,
+                [update_preview](int) { update_preview(); });
+        connect(copy_button, &QPushButton::clicked, dialog, [plan_text]() {
+            QGuiApplication::clipboard()->setText(plan_text->toPlainText());
+        });
+        // LICHII_DUPLICATE_GUARDED_APPLY_V1: explicit, token-verified removal only.
+        connect(guarded_apply_button, &QPushButton::clicked, dialog,
+                [this, dialog, keep_picker, guarded_apply_button]() {
+            const quint64 keeper = keep_picker->currentData().toULongLong();
+            if (keeper == 0) {
+                QMessageBox::warning(dialog, tr("Duplicate Game Manager"),
+                                     tr("Choose a valid keeper shortcut first."));
+                return;
+            }
+            const QString helper = OdinSteamToolPath(QStringLiteral("steam_duplicate_apply.py"));
+            if (!QFileInfo(helper).isFile()) {
+                QMessageBox::warning(dialog, tr("Duplicate Game Manager"),
+                                     tr("Guarded cleanup helper missing. Nothing changed."));
+                return;
+            }
+            QProcess preflight;
+            preflight.start(QStringLiteral("python3"),
+                QStringList{helper, QStringLiteral("--keep-appid"), QString::number(keeper),
+                            QStringLiteral("--json")});
+            if (!preflight.waitForFinished(30000) ||
+                preflight.exitStatus() != QProcess::NormalExit || preflight.exitCode() != 0) {
+                QMessageBox::warning(dialog, tr("Duplicate Game Manager"),
+                    tr("Safe removal preflight refused:\n%1\nNo Steam files changed.")
+                        .arg(QString::fromUtf8(preflight.readAllStandardError()).trimmed()));
+                return;
+            }
+            QJsonParseError json_error;
+            const QJsonDocument plan_doc = QJsonDocument::fromJson(
+                preflight.readAllStandardOutput(), &json_error);
+            if (json_error.error != QJsonParseError::NoError || !plan_doc.isObject()) {
+                QMessageBox::warning(dialog, tr("Duplicate Game Manager"),
+                                     tr("Invalid safe-removal plan. No Steam files changed."));
+                return;
+            }
+            const QJsonObject plan = plan_doc.object();
+            const quint64 planned_keeper = static_cast<quint64>(
+                plan.value(QStringLiteral("keeper_appid")).toDouble());
+            const int count = plan.value(QStringLiteral("removed_shortcuts")).toInt();
+            const QString token = plan.value(QStringLiteral("plan_token")).toString();
+            if (planned_keeper != keeper || count < 1 || token.size() != 64) {
+                QMessageBox::warning(dialog, tr("Duplicate Game Manager"),
+                                     tr("Unsafe or incomplete removal plan rejected."));
+                return;
+            }
+            const QString prompt = tr(
+                "Keep: %1 [AppID %2]\n"
+                "ROM: %3\n\n"
+                "Remove exactly %4 duplicate Lichii-managed shortcut(s)?\n"
+                "Collections changed: %5\n\n"
+                "Steam must be fully CLOSED. The operation creates a verified backup "
+                "with guarded Undo. ROMs, game saves, and ALL artwork files stay untouched.\n\n"
+                "This cannot be cancelled once metadata writes begin.")
+                .arg(plan.value(QStringLiteral("keeper_name")).toString())
+                .arg(keeper)
+                .arg(plan.value(QStringLiteral("rom_path")).toString())
+                .arg(count)
+                .arg(plan.value(QStringLiteral("collections_changed")).toInt());
+            if (QMessageBox::question(dialog, tr("Confirm duplicate shortcut removal"),
+                    prompt, QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+                != QMessageBox::Yes) {
+                return;
+            }
+            guarded_apply_button->setEnabled(false);
+            QProcess removal;
+            removal.start(QStringLiteral("python3"), QStringList{
+                helper, QStringLiteral("--keep-appid"), QString::number(keeper),
+                QStringLiteral("--apply"), QStringLiteral("--confirm-token"), token,
+                QStringLiteral("--confirm"), QStringLiteral("REMOVE-ONLY-SELECTED"),
+                QStringLiteral("--json")});
+            const bool finished = removal.waitForFinished(-1);
+            guarded_apply_button->setEnabled(true);
+            if (!finished || removal.exitStatus() != QProcess::NormalExit ||
+                removal.exitCode() != 0) {
+                QMessageBox::warning(dialog, tr("Duplicate Game Manager"),
+                    tr("Duplicate cleanup stopped:\n%1\n\n"
+                       "If files were partially written, retain the displayed recovery backup.")
+                        .arg(QString::fromUtf8(removal.readAllStandardError()).trimmed()));
+                return;
+            }
+            QJsonParseError result_error;
+            const QJsonDocument result_doc = QJsonDocument::fromJson(
+                removal.readAllStandardOutput(), &result_error);
+            if (result_error.error != QJsonParseError::NoError || !result_doc.isObject()) {
+                QMessageBox::warning(dialog, tr("Duplicate Game Manager"),
+                    tr("Cleanup completed but returned an unexpected report. "
+                       "Inspect Steam or its backup before retrying."));
+                dialog->accept();
+                return;
+            }
+            const QJsonObject outcome = result_doc.object();
+            QMessageBox::information(dialog, tr("Duplicate Game Manager"),
+                tr("Removed %1 duplicate shortcut(s).\n"
+                   "Updated %2 collection(s).\n\n"
+                   "ROMs, saved games, and artwork were not deleted.\n"
+                   "Backup: %3\n\n"
+                   "Restart Steam to refresh the library. Guarded Undo is available.")
+                    .arg(outcome.value(QStringLiteral("removed_shortcuts")).toInt())
+                    .arg(outcome.value(QStringLiteral("collections_changed")).toInt())
+                    .arg(outcome.value(QStringLiteral("backup")).toString()));
+            dialog->accept();
+        });
+        connect(close_button, &QPushButton::clicked, dialog, &QDialog::accept);
+        fill_keepers();
+        update_preview();
+        dialog->show();
+    });
+
+    show_readonly_report(reports_menu, tr("Preview Lichii/Steam library sync..."),
+                         QStringLiteral("steam_library_tools.py"),
+                         QStringList{QStringLiteral("--sync-preview")});
+    // LICHII_UNDO_MENU_V1: guarded by manifest + current Steam-file hashes.
+    auto* undo_action = config_menu->addAction(tr("Preview / undo last Lichii Steam change..."));
+    connect(undo_action, &QAction::triggered, this, [this]() {
+        const QString script = OdinSteamToolPath(QStringLiteral("steam_undo.py"));
+        QProcess preview;
+        preview.start(QStringLiteral("python3"), QStringList{script});
+        if (!preview.waitForFinished(10000) || preview.exitCode() != 0) {
+            QMessageBox::warning(this, tr("Undo unavailable"),
+                QString::fromUtf8(preview.readAllStandardError()).trimmed());
+            return;
+        }
+        const QString report = QString::fromUtf8(preview.readAllStandardOutput());
+        if (QMessageBox::warning(
+                this, tr("Review guarded Steam rollback"),
+                report + tr("\nRestore exactly these verified Steam files? "
+                            "This cannot recover downloaded artwork and can "
+                            "replace Steam changes made after the operation."),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+            return;
+        }
+        QProcess undo;
+        undo.start(QStringLiteral("python3"),
+                   QStringList{script, QStringLiteral("--apply"),
+                               QStringLiteral("--confirm"),
+                               QStringLiteral("RESTORE-STEAM-BACKUP")});
+        if (!undo.waitForFinished(20000) || undo.exitCode() != 0) {
+            QMessageBox::warning(this, tr("Steam rollback refused"),
+                                 QString::fromUtf8(undo.readAllStandardError()).trimmed());
+            return;
+        }
+        QMessageBox::information(this, tr("Steam rollback complete"),
+                                 QString::fromUtf8(undo.readAllStandardOutput()).trimmed());
+    });
+    auto* choose_artwork = scrape_menu->addAction(
+        tr("Choose artwork edition for ambiguous games..."));
+    connect(choose_artwork, &QAction::triggered, this, [this]() {
+        QString helper = OdinSteamToolPath(QStringLiteral("steam-integration.py"));
+        if (!QFileInfo::exists(helper)) {
+            QMessageBox::warning(this, tr("SteamGridDB artwork"),
+                                 tr("Steam Integration helper not installed."));
+            return;
+        }
+        // Only read registered Lichii games. No Steam metadata is modified.
+        QProcess lookup;
+        lookup.start(QStringLiteral("python3"),
+                     QStringList{helper, QStringLiteral("--list-artwork-matches")});
+        if (!lookup.waitForFinished(90000) ||
+            lookup.exitStatus() != QProcess::NormalExit || lookup.exitCode() != 0) {
+            QMessageBox::warning(
+                this, tr("SteamGridDB artwork"),
+                tr("Could not load SteamGridDB choices:\n%1")
+                    .arg(QString::fromUtf8(lookup.readAllStandardError()).trimmed()));
+            return;
+        }
+        QJsonParseError json_error;
+        const QJsonDocument doc = QJsonDocument::fromJson(lookup.readAllStandardOutput(),
+                                                          &json_error);
+        if (json_error.error != QJsonParseError::NoError || !doc.isArray()) {
+            QMessageBox::warning(this, tr("SteamGridDB artwork"),
+                                 tr("The game match list has an invalid format."));
+            return;
+        }
+        const QJsonArray games = doc.array();
+        if (games.isEmpty()) {
+            QMessageBox::information(
+                this, tr("SteamGridDB artwork"),
+                tr("No ambiguous matches in the current Lichii library."));
+            return;
+        }
+        QStringList games_to_choose;
+        for (const QJsonValue& value : games) {
+            games_to_choose << value.toObject().value(QStringLiteral("title")).toString();
+        }
+        bool accepted = false;
+        const QString game_label = QInputDialog::getItem(
+            this, tr("SteamGridDB artwork"), tr("Choose the Lichii game:"),
+            games_to_choose, 0, false, &accepted);
+        if (!accepted) {
+            return;
+        }
+        const int game_index = games_to_choose.indexOf(game_label);
+        if (game_index < 0) {
+            return;
+        }
+        const QJsonObject game = games.at(game_index).toObject();
+        const QJsonArray candidates = game.value(QStringLiteral("matches")).toArray();
+        QStringList candidate_labels;
+        for (const QJsonValue& value : candidates) {
+            const QJsonObject candidate = value.toObject();
+            const QJsonValue year_value = candidate.value(QStringLiteral("year"));
+            const QString year = year_value.isDouble()
+                                     ? QStringLiteral(" (%1)").arg(year_value.toInt())
+                                     : QString();
+            candidate_labels << QStringLiteral("%1%2 - SteamGridDB ID %3")
+                                    .arg(candidate.value(QStringLiteral("name")).toString(), year)
+                                    .arg(candidate.value(QStringLiteral("id")).toInt());
+        }
+        if (candidate_labels.isEmpty()) {
+            return;
+        }
+        const QString chosen = QInputDialog::getItem(
+            this, tr("SteamGridDB artwork"),
+            tr("Select the correct release. This choice is saved for the ROM title ID:"),
+            candidate_labels, 0, false, &accepted);
+        if (!accepted) {
+            return;
+        }
+        const int candidate_index = candidate_labels.indexOf(chosen);
+        if (candidate_index < 0) {
+            return;
+        }
+        const int sgdb_id = candidates.at(candidate_index).toObject()
+                                .value(QStringLiteral("id")).toInt();
+        const quint32 appid = static_cast<quint32>(
+            game.value(QStringLiteral("appid")).toDouble());
+        if (sgdb_id <= 0 || appid == 0) {
+            QMessageBox::warning(this, tr("SteamGridDB artwork"),
+                                 tr("Invalid game match. No changes made."));
+            return;
+        }
+        // The Python helper independently verifies this ID against a live
+        // exact-title search and the ROM's current Lichii library membership.
+        QProcess save;
+        save.start(QStringLiteral("python3"),
+                   QStringList{helper, QStringLiteral("--set-artwork-match"),
+                               QString::number(appid), QString::number(sgdb_id)});
+        if (!save.waitForFinished(90000) ||
+            save.exitStatus() != QProcess::NormalExit || save.exitCode() != 0) {
+            QMessageBox::warning(
+                this, tr("SteamGridDB artwork"),
+                tr("Could not save artwork choice:\n%1")
+                    .arg(QString::fromUtf8(save.readAllStandardError()).trimmed()));
+            return;
+        }
+        QMessageBox::information(
+            this, tr("SteamGridDB artwork"),
+            tr("Artwork selection saved. Use 'Scrape missing Steam artwork' "
+               "to download its available cover, hero, logo and icon."));
+    });
+    auto* configure_artwork = config_menu->addAction(tr("Configure SteamGridDB API key..."));
+    connect(configure_artwork, &QAction::triggered, this, [this]() {
+        bool accepted = false;
+        const QString api_key = QInputDialog::getText(
+            this, tr("SteamGridDB artwork"), tr("Paste your personal SteamGridDB API key:"),
+            QLineEdit::Password, QString(), &accepted).trimmed();
+        if (!accepted || api_key.isEmpty()) {
+            return;
+        }
+        if (api_key.size() < 12 || api_key.size() > 1024 || api_key.contains(QChar(u'\n')) ||
+            api_key.contains(QChar(u'\r')) || api_key.contains(QChar(u' '))) {
+            QMessageBox::warning(this, tr("SteamGridDB artwork"),
+                                 tr("Invalid key format. No changes made."));
+            return;
+        }
+        const QString parent = QDir::homePath() + QStringLiteral("/.config/lichii");
+        if (!QDir().mkpath(parent)) {
+            QMessageBox::warning(this, tr("SteamGridDB artwork"),
+                                 tr("Could not create the local configuration directory."));
+            return;
+        }
+        const QByteArray filepath = (parent + QStringLiteral("/steamgriddb-api-key")).toUtf8();
+        const QByteArray secret = api_key.toUtf8() + '\n';
+        // Open with O_NOFOLLOW and restrict permissions to the current user.
+        int fd = ::open(filepath.constData(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW,
+                        S_IRUSR | S_IWUSR);
+        if (fd < 0) {
+            QMessageBox::warning(this, tr("SteamGridDB artwork"),
+                                 tr("Could not securely open the API key file."));
+            return;
+        }
+        const bool success = ::fchmod(fd, S_IRUSR | S_IWUSR) == 0 &&
+                             ::write(fd, secret.constData(), secret.size()) == secret.size();
+        ::close(fd);
+        if (success) {
+            QMessageBox::information(
+                this, tr("SteamGridDB artwork"),
+                tr("SteamGridDB key saved locally. Import games or select "
+                   "'Scrape missing Steam artwork' to download available artwork."));
+        } else {
+            QMessageBox::warning(this, tr("SteamGridDB artwork"),
+                                 tr("Could not save the API key completely."));
+        }
+    });
+    reports_menu->addAction(view_latest_log);
+    connect(view_latest_log, &QAction::triggered, this, [this]() {
+        const QString log_path = QDir::homePath() +
+                                 QStringLiteral("/.local/share/lichii/logs/"
+                                                "steam-integration-latest.log");
+        QFile log_file(log_path);
+        QString content;
+        bool available = false;
+        if (log_file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            content = QString::fromUtf8(log_file.readAll());
+            available = true;
+        } else if (!QFileInfo::exists(log_path)) {
+            content = tr("No Steam Integration log yet.\n\n"
+                         "Run an import or 'Scrape missing Steam artwork' first, "
+                         "then reopen this window. Logs are saved automatically.");
+        } else {
+            content = tr("Unable to read the latest Steam Integration log:\n%1")
+                          .arg(log_file.errorString());
+        }
+
+        QDialog viewer(this);
+        viewer.setWindowTitle(tr("Latest Steam Integration Log"));
+        viewer.resize(820, 510);
+        auto* layout = new QVBoxLayout(&viewer);
+        auto* source = new QLabel(tr("Latest completed run: %1").arg(log_path), &viewer);
+        source->setWordWrap(true);
+        layout->addWidget(source);
+
+        auto* log_text = new QPlainTextEdit(&viewer);
+        log_text->setReadOnly(true);
+        log_text->setPlainText(content);
+        layout->addWidget(log_text);
+
+        auto* buttons = new QHBoxLayout();
+        auto* copy_button = new QPushButton(tr("Copy to clipboard"), &viewer);
+        auto* save_button = new QPushButton(tr("Save as .log..."), &viewer);
+        auto* close_button = new QPushButton(tr("Close"), &viewer);
+        copy_button->setEnabled(available);
+        save_button->setEnabled(available);
+        buttons->addWidget(copy_button);
+        buttons->addWidget(save_button);
+        buttons->addStretch();
+        buttons->addWidget(close_button);
+        layout->addLayout(buttons);
+
+        connect(copy_button, &QPushButton::clicked, &viewer, [content]() {
+            QGuiApplication::clipboard()->setText(content);
+        });
+        connect(save_button, &QPushButton::clicked, &viewer,
+                [this, &viewer, content]() {
+                    QFileDialog save_dialog(
+                        &viewer, tr("Save Steam Integration Log"),
+                        QDir::homePath() + QStringLiteral("/steam-integration-latest.log"),
+                        tr("Log files (*.log)"));
+                    save_dialog.setAcceptMode(QFileDialog::AcceptSave);
+                    save_dialog.setDefaultSuffix(QStringLiteral("log"));
+                    if (save_dialog.exec() != QDialog::Accepted ||
+                        save_dialog.selectedFiles().isEmpty()) {
+                        return;
+                    }
+                    const QString destination = save_dialog.selectedFiles().first();
+                    if (!destination.endsWith(QStringLiteral(".log"), Qt::CaseInsensitive)) {
+                        QMessageBox::warning(
+                            &viewer, tr("Save Steam Integration Log"),
+                            tr("Choose a filename ending with .log. No file was saved."));
+                        return;
+                    }
+                    QSaveFile output(destination);
+                    if (!output.open(QIODevice::WriteOnly)) {
+                        QMessageBox::warning(
+                            &viewer, tr("Save Steam Integration Log"),
+                            tr("Could not open the selected file:\n%1").arg(output.errorString()));
+                        return;
+                    }
+                    const QByteArray bytes = content.toUtf8();
+                    if (output.write(bytes) != bytes.size() || !output.commit()) {
+                        QMessageBox::warning(
+                            &viewer, tr("Save Steam Integration Log"),
+                            tr("Could not finish saving the .log file:\n%1")
+                                .arg(output.errorString()));
+                        return;
+                    }
+                    QMessageBox::information(
+                        &viewer, tr("Steam Integration Log"),
+                        tr("Saved log to:\n%1").arg(destination));
+                });
+        connect(close_button, &QPushButton::clicked, &viewer, &QDialog::accept);
+        viewer.exec();
+    });
+    import_menu->addSeparator();
+    add_steam_action(import_menu, tr("Clear imported ROMs from Steam"), QStringLiteral("clear"));
+#endif
+
     // fallback can only be set once, colorful theme icons are okay on both light/dark
     QIcon::setFallbackThemeName(QStringLiteral("colorful"));
     QIcon::setFallbackSearchPaths(QStringList(QStringLiteral(":/icons")));
@@ -662,6 +1794,38 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     ConnectWidgetEvents();
 
     QtCommon::SetupHID();
+    // A detected handheld default is applied only on genuine first setup,
+    // never to an established user configuration.
+    QString odin_handheld_preset_status;
+    if (HandheldProfiles::MaybeApplyFirstLaunch(first_start, &odin_handheld_preset_status)) {
+        Settings::UpdateGPUAccuracy();
+        QtCommon::system->ApplySettings();
+        config->SaveAllValues();
+    }
+    // Preserve validated Odin idle-only P1/P2 routing. Active games are never remapped.
+    auto* odin_controller_timer = new QTimer(this);
+    odin_controller_timer->setInterval(2500);
+    connect(odin_controller_timer, &QTimer::timeout, this, [this]() {
+        if (emulation_running || boot_in_progress || !input_subsystem ||
+            QApplication::activeModalWidget()) {
+            return;
+        }
+        if (ControllerRouting::AutomaticEnabled()) {
+            input_subsystem->PumpEvents(true);
+        }
+        QString outcome;
+        if (ControllerRouting::MaybeApply(*input_subsystem, *QtCommon::system, &outcome)) {
+            config->SaveAllValues();
+            controller_dialog->refreshConfiguration();
+            ControllerRouting::RecordAutomaticBaseline();
+        }
+    });
+    odin_controller_timer->start();
+    if (!emulation_running && !boot_in_progress && input_subsystem &&
+        ControllerRouting::MaybeApply(*input_subsystem, *QtCommon::system)) {
+        config->SaveAllValues();
+        ControllerRouting::RecordAutomaticBaseline();
+    }
     controller_dialog->refreshConfiguration();
 
     UpdateWindowTitle();
@@ -886,6 +2050,136 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         VkDeviceInfo::PopulateRecords(vk_device_records, this->window()->windowHandle());
 #endif
     }
+
+    // STARTUP_HARDWARE_DIAGNOSTICS_V1: collect once after the UI and input backends
+    // have initialized. Never block boot with external commands or a modal dialog.
+    const auto detect_hardware = [this]() {
+        const auto report = HardwareDiagnostics::Collect(vk_device_records, *input_subsystem);
+        HardwareDiagnostics::SaveReport(report);  // Best effort; unavailable data is nonfatal.
+        return HardwareDiagnostics::FormatReport(report);
+    };
+    QTimer::singleShot(0, this, [detect_hardware]() { detect_hardware(); });
+
+    auto* hardware_action = ui->menu_Help->addAction(
+        tr("Hardware & Controller Diagnostics..."));
+    connect(hardware_action, &QAction::triggered, this, [this, detect_hardware]() {
+        auto* dialog = new QDialog(this);
+        dialog->setAttribute(Qt::WA_DeleteOnClose);
+        dialog->setWindowTitle(tr("Hardware & Controller Diagnostics"));
+        dialog->resize(850, 610);
+        auto* layout = new QVBoxLayout(dialog);
+        auto* report_text = new QPlainTextEdit(dialog);
+        report_text->setReadOnly(true);
+        report_text->setPlainText(detect_hardware());
+        layout->addWidget(report_text);
+        // CONTROLLER_ASSIGNMENT_UI_V1: Player 1 priority is configured in
+        // Emulation -> Configure -> Controls, above the Docked/Handheld options.
+        auto* automatic = new QCheckBox(
+            tr("Automatically assign controller players when Lichii is idle"), dialog);
+        automatic->setChecked(ControllerRouting::AutomaticEnabled());
+        layout->addWidget(automatic);
+        auto* apply_routing = new QPushButton(tr("Apply player assignments now"), dialog);
+        layout->addWidget(apply_routing);
+        auto* save_handheld_preset = new QPushButton(
+            tr("Save current settings as detected handheld default..."), dialog);
+        layout->addWidget(save_handheld_preset);
+        const auto refresh_report = [report_text, detect_hardware]() {
+            report_text->setPlainText(detect_hardware());
+        };
+        connect(automatic, &QCheckBox::toggled, dialog,
+                [this, automatic, refresh_report](bool enabled) {
+                    if (enabled && QMessageBox::question(
+                        this, tr("Automatic controller assignment"),
+                        tr("Enable automatic player assignment? This can replace Player 1 and "
+                           "Player 2 controller mappings when no game is running. Existing "
+                           "manual mappings are otherwise preserved."),
+                        QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+                        QSignalBlocker block(automatic);
+                        automatic->setChecked(false);
+                        return;
+                    }
+                    ControllerRouting::SetAutomaticEnabled(enabled);
+                    if (enabled)
+                        ControllerRouting::AllowExplicitRemap();
+                    refresh_report();
+                });
+        connect(save_handheld_preset, &QPushButton::clicked, dialog,
+                [this, refresh_report]() {
+                    if (emulation_running || boot_in_progress) {
+                        QMessageBox::information(this, tr("Handheld default"),
+                            tr("Finish the active game before saving a default configuration."));
+                        return;
+                    }
+                    const auto info = HandheldProfiles::Detect();
+                    if (info.value(QStringLiteral("status")).toString() !=
+                        QStringLiteral("exact-variant")) {
+                        QMessageBox::warning(this, tr("Handheld default"),
+                            tr("Could not identify this handheld model confidently. "
+                               "No preset was saved."));
+                        return;
+                    }
+                    if (QMessageBox::question(
+                            this, tr("Save handheld default"),
+                            tr("Save the current global performance settings as the default "
+                               "for %1 %2? It will be applied only at first setup or on "
+                               "the next launch after Reset to Defaults. Controller button "
+                               "mappings, Steam data, keys and games are excluded.")
+                                .arg(info.value(QStringLiteral("handheld")).toString(),
+                                     info.value(QStringLiteral("model")).toString()),
+                            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+                        QMessageBox::Yes)
+                        return;
+                    QString outcome;
+                    const bool saved = HandheldProfiles::SaveCurrentAsDefault(&outcome);
+                    if (saved)
+                        QMessageBox::information(this, tr("Handheld default saved"), outcome);
+                    else
+                        QMessageBox::warning(this, tr("Handheld default not saved"), outcome);
+                    refresh_report();
+                });
+        connect(apply_routing, &QPushButton::clicked, dialog,
+                [this, refresh_report]() {
+                    if (emulation_running || boot_in_progress) {
+                        QMessageBox::information(this, tr("Controller assignment"),
+                            tr("Finish the active game before changing player mappings."));
+                        return;
+                    }
+                    if (QMessageBox::question(
+                            this, tr("Apply controller assignment"),
+                            tr("Replace current Player 1 and Player 2 controller mappings "
+                               "using the detected devices?"),
+                            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) !=
+                        QMessageBox::Yes)
+                        return;
+                    ControllerRouting::SetAutomaticEnabled(true);
+                    ControllerRouting::AllowExplicitRemap();
+                    QString outcome;
+                    const bool changed =
+                        ControllerRouting::MaybeApply(*input_subsystem, *QtCommon::system, &outcome);
+                    if (changed) {
+                        config->SaveAllValues();
+                        controller_dialog->refreshConfiguration();
+                        ControllerRouting::RecordAutomaticBaseline();
+                    }
+                    QMessageBox::information(this, tr("Controller assignment"), outcome);
+                    refresh_report();
+                });
+        auto* buttons = new QHBoxLayout();
+        auto* refresh = new QPushButton(tr("Rescan"), dialog);
+        auto* copy = new QPushButton(tr("Copy report"), dialog);
+        auto* close = new QPushButton(tr("Close"), dialog);
+        buttons->addWidget(refresh);
+        buttons->addWidget(copy);
+        buttons->addStretch();
+        buttons->addWidget(close);
+        layout->addLayout(buttons);
+        connect(refresh, &QPushButton::clicked, dialog, refresh_report);
+        connect(copy, &QPushButton::clicked, dialog, [report_text]() {
+            QGuiApplication::clipboard()->setText(report_text->toPlainText());
+        });
+        connect(close, &QPushButton::clicked, dialog, &QDialog::accept);
+        dialog->show();
+    });
 
     if (controller_startup) {
         startup_navigation(false);
@@ -1470,6 +2764,9 @@ void MainWindow::InitializeWidgets() {
                                         .tools = ui->menu_Tools,
                                         .multiplayer = ui->menu_Multiplayer,
                                         .help = ui->menu_Help,
+#if defined(__linux__)
+                                        .steam = findChild<QMenu*>(QStringLiteral("lichiiOdinSteamMenu")),
+#endif
                                         .big_picture = big_picture_action},
                                        content);
     ui->horizontalLayout->addWidget(launcher);
@@ -9064,6 +10361,10 @@ void MainWindow::UpdateInputDrivers() {
 }
 
 void MainWindow::AutoAssignSingleController() {
+    // Odin multi-pad routing owns P1/P2 while enabled.
+    if (ControllerRouting::AutomaticEnabled()) {
+        return;
+    }
     const auto now = std::chrono::steady_clock::now();
     if (now - last_controller_autodetect < std::chrono::seconds{1}) {
         return;

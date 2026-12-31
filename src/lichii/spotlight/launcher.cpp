@@ -323,6 +323,8 @@ public:
                         act->trigger();
                     });
         }
+        add_menu_row(tr("Steam"), QStringLiteral("game-controller"),
+                     QStringLiteral("spotlightBigPictureSteam"), actions.steam);
         add_menu_row(tr("Tools"), QStringLiteral("wrench"),
                      QStringLiteral("spotlightBigPictureTools"), actions.tools);
         add_menu_row(tr("Help"), QStringLiteral("question"),
@@ -559,6 +561,10 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     more->setTitle(tr("Tools & help"));
     more->AddSharedMenu(actions.tools, Icon(u"wrench", Color::MenuInk, 16));
     more->AddSharedMenu(actions.help, Icon(u"question", Color::MenuInk, 16));
+    // Spotlight can hide the classic menu bar. Keep Steam accessible in the modern toolbar.
+    if (actions.steam != nullptr) {
+        more->AddSharedMenu(actions.steam, Icon(u"game-controller", Color::MenuInk, 16));
+    }
     if constexpr (HiddenMenuBar) {
         more->addSeparator();
         pin_menu->setCheckable(true);

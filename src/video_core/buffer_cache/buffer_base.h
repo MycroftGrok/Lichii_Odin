@@ -128,6 +128,10 @@ public:
         write_tick = write_tick_;
     }
 
+    // Odin PR1903 opt-in: remember command submission for mapped-buffer readback.
+    [[nodiscard]] u64 GpuWriteTick() const noexcept { return gpu_write_tick; }
+    void SetGpuWriteTick(u64 tick) noexcept { gpu_write_tick = tick; }
+
     u64 getWriteStamp() const noexcept {
         return write_stamp;
     }
@@ -160,6 +164,7 @@ private:
     size_t size_bytes = 0;
     u64 write_tick = 0;
     u64 write_stamp = 0; ///< The last GPU write, for the runtime's WaitForWrite
+    u64 gpu_write_tick = 0; ///< Optional PR1903 mapped readback timeline
     u64 lru_tick = ~u64{0};
     u64 creation_id = 0;
 };

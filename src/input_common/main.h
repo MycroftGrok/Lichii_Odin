@@ -173,7 +173,8 @@ public:
     void StopMapping() const;
 
     /// Signals SDL driver for new input events
-    void PumpEvents() const;
+    // Optional idle-only HID refresh for Odin external-controller hotplug.
+    void PumpEvents(bool idle_rescan = false) const;
 
 private:
     struct Impl;

@@ -934,7 +934,11 @@ std::optional<QList<Scan::Row>> GameListWorker::ScanFile(const QString& path) {
         const auto result = app_loader.ReadTitle(name);
         const FileSys::PatchManager patch{id, system.GetFileSystemController(),
                                           system.GetContentProvider()};
-        if ((file_type == FileType::NCA || file_type == FileType::NAX) && id != 0 &&
+        // Odin artwork parity: a NUP can carry a Control NCA just like a loose NCA.
+        // Preserve user-selected artwork (resolved later by MakeRow) and use the
+        // embedded icon only if the application's normal ReadIcon missed it.
+        if ((file_type == FileType::NCA || file_type == FileType::NAX ||
+             file_type == FileType::NUP) && id != 0 &&
             (result != ResultStatus::Success || name.empty() || name == " " || icon.empty())) {
             const auto [nacp, icon_file] = patch.GetControlMetadata();
             if (nacp && (result != ResultStatus::Success || name.empty() || name == " ")) {

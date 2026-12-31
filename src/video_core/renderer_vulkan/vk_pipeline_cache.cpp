@@ -907,11 +907,19 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         TestCooperativeHmmaTiles(device);
     // Ocarina's output network (145 HMMAs a thread): 47 ms a dispatch on an M4 Pro through
     // shuffles, 8 ms through shared memory.
-    profile.software_hmma_through_shared_memory = device.IsMoltenVK() &&
-                                                  device.GetVendorID() == APPLE_VENDOR_ID &&
-                                                  !profile.support_cooperative_hmma &&
-                                                  !profile.support_cooperative_hmma_16x16x16 &&
-                                                  !profile.support_cooperative_hmma_8x8x8;
+    // Optional Adreno/Turnip migration of the prior Odin HMMA LDS work. Build 817
+    // already has a safer staged software path with eligibility/barrier checks.
+    // Default OFF until the new Ocarina gameplay/artifact comparison validates it.
+    constexpr u32 QUALCOMM_VENDOR_ID = 0x5143;
+    const char* const odin_hmma_request = std::getenv("LICHII_ODIN_HMMA_STAGING");
+    const bool odin_hmma_stage =
+        odin_hmma_request != nullptr && std::string_view(odin_hmma_request) == "1" &&
+        device.GetVendorID() == QUALCOMM_VENDOR_ID && !device.IsMoltenVK();
+    profile.software_hmma_through_shared_memory =
+        ((device.IsMoltenVK() && device.GetVendorID() == APPLE_VENDOR_ID) || odin_hmma_stage) &&
+        !profile.support_cooperative_hmma &&
+        !profile.support_cooperative_hmma_16x16x16 &&
+        !profile.support_cooperative_hmma_8x8x8;
     if (profile.software_hmma_through_shared_memory) {
         LOG_INFO(Render_Vulkan, "Software guest tensor operations read shared memory");
     }

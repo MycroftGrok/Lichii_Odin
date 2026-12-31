@@ -1,0 +1,172 @@
+name: Lichii Odin - Native Linux ARM64 Build
+
+on:
+  push:
+    branches:
+      - odin/build861-full-integration
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lichii-odin-arm64-full-integration
+  cancel-in-progress: false
+
+jobs:
+  linux-aarch64:
+    name: Build portable Odin 3 Linux ARM64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - name: Check out our build 817 branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0  # Needed for pinned build-817 ancestry check
+
+      - name: Verify ARM64 runner and official 817 ancestry
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "aarch64"
+          git merge-base --is-ancestor a573d12a30a4e3f0cd5746f30ffe47c7fd1811ac HEAD
+          git log -1 --format='%H %s'
+          git diff --check a573d12a30a4e3f0cd5746f30ffe47c7fd1811ac HEAD
+
+      - name: Install Lichii ARM64 build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            autoconf g++ gcc git glslang-tools libglu1-mesa-dev libegl-dev \
+            libdbus-1-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev \
+            libpulse-dev libtool libudev-dev libxkbcommon-x11-0 \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            mesa-common-dev mold nasm ninja-build pigz \
+            libavfilter-dev libavcodec-dev libswscale-dev pkg-config zlib1g-dev \
+            libva-dev libvdpau-dev spirv-tools spirv-headers libusb-1.0-0-dev \
+            libopus-dev libasound2-dev ccache python3-zstandard \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
+            libdecor-0-dev libdrm-dev libgbm-dev libgles-dev libibus-1.0-dev \
+            libjack-jackd2-dev libpipewire-0.3-dev libsndio-dev libx11-xcb-dev
+          cmake --version
+
+      - name: Install official Qt 6.8.3 for Linux ARM64
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.3"
+          host: linux_arm64
+          target: desktop
+          arch: linux_gcc_arm64
+          dir: /tmp
+          modules: qtimageformats
+          cache: true
+
+      - name: Configure Qt and native ARM64 build
+        shell: bash
+        run: |
+          set -euo pipefail
+          QT_ROOT_DIR="/tmp/Qt/6.8.3/gcc_arm64"
+          test -d "$QT_ROOT_DIR/lib/cmake/Qt6"
+          echo "QT_ROOT_DIR=$QT_ROOT_DIR" >> "$GITHUB_ENV"
+          echo "QT_PLUGIN_PATH=$QT_ROOT_DIR/plugins" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$QT_ROOT_DIR/lib" >> "$GITHUB_ENV"
+          echo "$QT_ROOT_DIR/bin" >> "$GITHUB_PATH"
+          cmake -S . -B build/release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF -DLICHII_TESTS=OFF \
+            -DENABLE_QT=ON -DENABLE_QT_TRANSLATION=ON \
+            -DLICHII_CMD=ON -DLICHII_ROOM=OFF -DLICHII_ROOM_STANDALONE=OFF \
+            -DLICHII_USE_BUNDLED_QT=OFF \
+            -DLICHII_USE_BUNDLED_SDL3=ON \
+            -DVulkanHeaders_FORCE_BUNDLED=ON \
+            -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
+            -DENABLE_UPDATE_CHECKER=OFF \
+            -DUSE_CCACHE=ON -DENABLE_LTO=OFF \
+            -DCMAKE_CXX_FLAGS=-Wno-error=shadow \
+            -DLICHII_BUILD_TAG=odin-build861 \
+            -DLICHII_BUILD_PLATFORM=linux-aarch64 \
+            "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR"
+
+      - name: Compile native Linux ARM64 emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build/release --target lichii lichii-cmd --parallel "$(nproc)"
+          test -x build/release/bin/lichii
+          test -x build/release/bin/eden-cli
+          file build/release/bin/lichii
+          readelf -h build/release/bin/lichii | grep -F AArch64
+          ccache --show-stats
+
+      - name: Run Steam integration regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m compileall -q scripts
+          python3 -m unittest discover -s scripts/tests -p 'test_steam*.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_duplicate*.py' -v
+          python3 -m unittest discover -s scripts/tests -p 'test_manual_artwork.py' -v
+
+      - name: Package self-contained Odin ARM64 AppImage and tar.gz
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          test "$arch" = "aarch64"
+          tools="$RUNNER_TEMP/linuxdeploy"
+          mkdir -p "$tools" AppDir/usr/bin AppDir/usr/share/lichii AppDir/usr/share/licenses
+          curl -fLsS --retry 3 -o "$tools/linuxdeploy-$arch.AppImage" \
+            "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage"
+          curl -fLsS --retry 3 -o "$tools/linuxdeploy-plugin-qt-$arch.AppImage" \
+            "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-$arch.AppImage"
+          chmod +x "$tools"/*.AppImage
+          cp build/release/bin/nx2_switches.txt AppDir/usr/bin/
+          cp -r build/release/bin/fonts AppDir/usr/share/lichii/
+          # Include the exact Steam integration Python tools in the portable package.
+          mkdir -p AppDir/usr/share/lichii/tools
+          cp scripts/steam-integration.py scripts/steam_*.py AppDir/usr/share/lichii/tools/
+          chmod 0755 AppDir/usr/share/lichii/tools/steam-integration.py
+          if [ -f build/release/bin/librenhdrum.so ]; then
+            cp build/release/bin/librenhdrum.so AppDir/usr/bin/
+            if [ -d build/release/bin/licenses/renhdrum ]; then
+              cp -r build/release/bin/licenses/renhdrum AppDir/usr/share/licenses/
+            fi
+          fi
+          cp dist/lichii.png "$RUNNER_TEMP/io.github.zortos293.lichii.png"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export QMAKE="$QT_ROOT_DIR/bin/qmake"
+          export EXTRA_QT_MODULES=waylandcompositor
+          export EXTRA_PLATFORM_PLUGINS='libqwayland-egl.so;libqwayland-generic.so'
+          export OUTPUT="lichii-odin-build861-linux-aarch64.AppImage"
+          export ARCH="$arch"
+          export PATH="$tools:$PATH"
+          "$tools/linuxdeploy-$arch.AppImage" --appdir AppDir \
+            --executable build/release/bin/lichii \
+            --executable build/release/bin/eden-cli \
+            --exclude-library 'libvulkan.so*' \
+            --desktop-file dist/io.github.zortos293.lichii.desktop \
+            --icon-file "$RUNNER_TEMP/io.github.zortos293.lichii.png" \
+            --plugin qt --output appimage
+          test -s "$OUTPUT"
+          test -f AppDir/usr/bin/qt.conf
+          mv AppDir lichii
+          ln -s usr/bin/lichii lichii/lichii
+          ln -s usr/bin/eden-cli lichii/eden-cli
+          tar -czf lichii-odin-build861-linux-aarch64.tar.gz lichii
+          sha256sum lichii-odin-build861-linux-aarch64.* > SHA256SUMS.txt
+          ls -lh lichii-odin-build861-linux-aarch64.* SHA256SUMS.txt
+
+      - name: Publish Odin ARM64 build artifacts (no GitHub release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: lichii-odin-build861-linux-aarch64
+          path: |
+            lichii-odin-build861-linux-aarch64.AppImage
+            lichii-odin-build861-linux-aarch64.tar.gz
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
