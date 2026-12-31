@@ -210,13 +210,17 @@ struct UserConfig {
     /// This is only used if fastmem_pointer is set.
     std::uint32_t fastmem_address_space_bits = 36;
 
-    // Minimum size is about 8MiB. Maximum size is about 128MiB (arm64 host) or 2GiB (x64 host).
-    // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
+    // Minimum size is about 8MiB. Maximum is about 2GiB (x86-64).
+    // An ARM64 host uses whole multiples of 128MiB for branch-reachable regions.
     std::uint32_t code_cache_size = 128 * 1024 * 1024;  // bytes
 
-    /// x64 backend: Jits made with the same cache (MakeSharedCodeCache) run each other's code.
-    /// They must emulate one process (same page table and fastmem arena), count no cycles, use
-    /// compact_block_exits and be destroyed together. The first Jit's config sizes the cache.
+    /// ARM64 testing override: nonzero region size in bytes, in multiples of 64KiB,
+    /// at least 2MiB and no more than 128MiB. Zero uses native 128MiB regions.
+    std::uint32_t code_cache_region_size = 0;
+
+    /// x64 and arm64 backends: Jits made with the same cache share generated code.
+    /// They must emulate one process (same page table and fastmem arena) and be
+    /// destroyed together; callback/optimizer configuration must be compatible.
     std::shared_ptr<SharedCodeCache> shared_code_cache;
 
     /// Diagnostics: when set, the x64 backend counts here the dispatcher's C++ block lookups,
