@@ -675,7 +675,18 @@ if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/jit_fp_branch.cpp)
 
     target_sources(tests PRIVATE core/jit_and_masks.cpp)
-    # The shared code cache is x64 only.
+    # The ARM64 shared JIT code cache uses the portable shared-cache tests.
+    if (ARCHITECTURE_arm64)
+        target_sources(tests PRIVATE core/jit_shared_cache.cpp)
+        if (DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
+            set_property(SOURCE core/jit_shared_cache.cpp APPEND PROPERTY
+                COMPILE_DEFINITIONS DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
+        endif()
+        add_executable(jit_shared_cache_tests EXCLUDE_FROM_ALL core/jit_shared_cache.cpp)
+        target_link_libraries(jit_shared_cache_tests PRIVATE common dynarmic::dynarmic
+            Catch2::Catch2WithMain Threads::Threads)
+    endif()
+    # x64 shared-cache tests also exercise platform-specific static-code paths.
     if (ARCHITECTURE_x86_64)
         target_sources(tests PRIVATE common/x64_call_reach.cpp core/jit_vector_min_max.cpp)
 

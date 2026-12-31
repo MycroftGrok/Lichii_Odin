@@ -233,8 +233,11 @@ struct UserConfig {
         std::uint64_t blocks_invalidated = 0; ///< arm64 only
         std::uint64_t invalidated_bytes = 0; ///< Code space they keep until a clear (arm64 only)
         std::uint64_t fastmem_recompiles = 0; ///< Fastmem faults that request block invalidation
-        std::uint64_t fastmem_faults = 0; ///< Faults matched to a fastmem access (x64 only)
+        std::uint64_t fastmem_faults = 0; ///< Faults matched to a fastmem access (x64, arm64)
+        std::uint64_t invalidation_requests = 0; ///< Requests to halt JITs for invalidation (arm64)
         std::uint64_t code_bytes = 0; ///< Code cache in use at the last update (arm64 and x64)
+        std::uint64_t far_link_veneers = 0; ///< Inter-region veneers (arm64)
+        std::uint64_t unlinked_far_links = 0; ///< Links without veneer room (arm64)
     };
     Counters* counters = nullptr;
 
