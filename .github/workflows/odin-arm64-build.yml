@@ -4,13 +4,14 @@ on:
   push:
     branches:
       - odin/build861-full-integration
+      - odin/build861-upstream-harvest
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: lichii-odin-arm64-full-integration
+  group: lichii-odin-arm64-${{ github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -19,13 +20,13 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 180
     steps:
-      - name: Check out our build 817 branch
+      - name: Check out pinned Lichii Odin integration
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 0  # Needed for pinned build-817 ancestry check
+          fetch-depth: 0  # Needed for pinned stable 861 ancestry check
 
-      - name: Verify ARM64 runner and official 817 ancestry
+      - name: Verify ARM64 runner and official stable 861 ancestry
         shell: bash
         run: |
           set -euo pipefail
@@ -65,6 +66,12 @@ jobs:
           modules: qtimageformats
           cache: true
 
+      - name: Verify consolidated Odin integration before compilation
+        shell: bash
+        run: |
+          python3 scripts/tests/test_odin_harvest_safety.py
+          git diff --check HEAD~1 HEAD
+
       - name: Configure Qt and native ARM64 build
         shell: bash
         run: |
@@ -88,7 +95,7 @@ jobs:
             -DUSE_CCACHE=ON -DENABLE_LTO=OFF \
             -DENABLE_LSFG=ON -DENABLE_LSFG4=ON \
             -DCMAKE_CXX_FLAGS=-Wno-error=shadow \
-            -DLICHII_BUILD_TAG=odin-build861 \
+            -DLICHII_BUILD_TAG=odin-build861-harvest \
             -DLICHII_BUILD_PLATFORM=linux-aarch64 \
             "-DCMAKE_PREFIX_PATH=$QT_ROOT_DIR"
 
@@ -142,7 +149,7 @@ jobs:
           export QMAKE="$QT_ROOT_DIR/bin/qmake"
           export EXTRA_QT_MODULES=waylandcompositor
           export EXTRA_PLATFORM_PLUGINS='libqwayland-egl.so;libqwayland-generic.so'
-          export OUTPUT="lichii-odin-build861-linux-aarch64.AppImage"
+          export OUTPUT="lichii-odin-build861-harvest-linux-aarch64.AppImage"
           export ARCH="$arch"
           export PATH="$tools:$PATH"
           "$tools/linuxdeploy-$arch.AppImage" --appdir AppDir \
@@ -157,17 +164,17 @@ jobs:
           mv AppDir lichii
           ln -s usr/bin/lichii lichii/lichii
           ln -s usr/bin/eden-cli lichii/eden-cli
-          tar -czf lichii-odin-build861-linux-aarch64.tar.gz lichii
-          sha256sum lichii-odin-build861-linux-aarch64.* > SHA256SUMS.txt
-          ls -lh lichii-odin-build861-linux-aarch64.* SHA256SUMS.txt
+          tar -czf lichii-odin-build861-harvest-linux-aarch64.tar.gz lichii
+          sha256sum lichii-odin-build861-harvest-linux-aarch64.* > SHA256SUMS.txt
+          ls -lh lichii-odin-build861-harvest-linux-aarch64.* SHA256SUMS.txt
 
       - name: Publish Odin ARM64 build artifacts (no GitHub release)
         uses: actions/upload-artifact@v4
         with:
-          name: lichii-odin-build861-linux-aarch64
+          name: lichii-odin-build861-harvest-linux-aarch64
           path: |
-            lichii-odin-build861-linux-aarch64.AppImage
-            lichii-odin-build861-linux-aarch64.tar.gz
+            lichii-odin-build861-harvest-linux-aarch64.AppImage
+            lichii-odin-build861-harvest-linux-aarch64.tar.gz
             SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
