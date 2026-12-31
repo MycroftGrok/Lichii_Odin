@@ -20,6 +20,7 @@
 #include <QStringList>
 
 #include "common/settings.h"
+#include "common/fs/path_util.h"
 
 namespace {
 bool suppress_profiles_after_reset = false;
@@ -291,6 +292,147 @@ bool MaybeApplyFirstLaunch(bool fresh_global_config, QString* reason) {
     prefs.remove(QStringLiteral("pending_after_reset"));
     say(QStringLiteral("Applied %1 saved performance settings from %2").arg(changed).arg(id));
     return changed > 0;
+}
+
+// The user-reported 29 FPS Ocarina profile was captured on an Odin 3 Ultra,
+// SM8750/Adreno 830, with the exact integrated build-861 executable. This is a
+// per-title recommendation, not a change to general handheld defaults.
+//
+// Never replace an existing per-game file: a user who has already opened Game
+// Settings, even with no visible modifications, keeps their own configuration.
+// No power profile, fan control, controller mapping, Steam or ROM data is touched.
+bool MaybeSeedOcarinaSm8750(QString* reason) {
+    auto say = [reason](const QString& message) {
+        if (reason)
+            *reason = message;
+    };
+#if defined(Q_OS_LINUX) && (defined(Q_PROCESSOR_ARM_64) || defined(__aarch64__))
+    const QString compatible =
+        ReadSmall(QStringLiteral("/proc/device-tree/compatible")).toLower();
+    // Match the actual Snapdragon 8 Elite SoC, not a potentially reused input
+    // controller name. Covers AYN Odin 3 and other Linux SM8750/Adreno 830 units.
+    const QStringList ids = compatible.split(QRegularExpression(QStringLiteral(R"(\s+)")),
+                                             Qt::SkipEmptyParts);
+    const bool is_sm8750 = std::any_of(ids.cbegin(), ids.cend(), [](const QString& id) {
+        return id == QStringLiteral("qcom,sm8750") ||
+               id.startsWith(QStringLiteral("qcom,sm8750-"));
+    });
+    if (!is_sm8750) {
+        say(QStringLiteral("Not SM8750 hardware: existing Ocarina defaults retained"));
+        return false;
+    }
+
+    const auto config_path =
+        Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "custom" /
+        "0400486024DEC000.ini";
+    const QString path = QString::fromStdString(Common::FS::PathToUTF8String(config_path));
+    const QFileInfo file_info(path);
+    if (file_info.exists() || file_info.isSymLink()) {
+        say(QStringLiteral("Existing Ocarina per-game settings preserved"));
+        return false;
+    }
+    const QString parent = file_info.absolutePath();
+    if (QFileInfo(parent).isSymLink() || !QDir().mkpath(parent)) {
+        say(QStringLiteral("Cannot safely create Ocarina settings folder"));
+        return false;
+    }
+
+    // Only switchable per-game settings are included. Settings forcibly global
+    // in Config::desktop_global_only_settings must never be silently overridden.
+    // Values from the 2026-12-31 captured effective profile; per-game explicit
+    // overrides make a new profile independent of unrelated global preferences.
+    struct OotSetting {
+        const char* section;
+        const char* key;
+        const char* value;
+        bool requires_large_ram;
+    };
+    static constexpr OotSetting settings[] = {
+        {"Cpu", "cpu_backend", "0", false},            // Dynarmic (captured)
+        {"Cpu", "cpu_accuracy", "0", false},
+        {"Core", "use_multi_core", "true", false},
+        {"Core", "memory_layout_mode", "4", true},     // 12 GiB layout
+        {"Core", "sync_core_speed", "true", false},
+        {"Core", "use_speed_limit", "true", false},
+        {"Core", "speed_limit", "100", false},
+        {"System", "fast_cpu_time", "0", false},
+        {"System", "use_docked_mode", "0", false},
+        {"Renderer", "backend", "1", false},           // Vulkan
+        {"Renderer", "vulkan_device", "0", false},
+        {"Renderer", "resolution_setup", "2", false}, // 0.75x
+        {"Renderer", "fps_limit", "60", false},
+        {"Renderer", "nx2_frame_rate_limit", "60", false},
+        {"Renderer", "scaling_filter", "13", false},    // SGSR
+        {"Renderer", "anti_aliasing", "0", false},
+        {"Renderer", "oot_anti_aliasing", "1", false}, // No sharpening
+        {"Renderer", "ocarina_fsr", "false", false},
+        {"Renderer", "frame_gen", "true", false},      // Displayed FPS may include generated frames
+        {"Renderer", "gpu_accuracy", "0", false},
+        {"Renderer", "nvdec_emulation", "2", false},
+        {"Renderer", "dma_accuracy", "0", false},
+        {"Renderer", "gpu_fence_behavior", "0", false},
+        {"Renderer", "native_async_draws", "0", false},
+        {"Renderer", "native_pipeline_wait_ms", "8", false},
+        {"Renderer", "skip_unbuilt_mesh_draws", "false", false},
+        {"Renderer", "precache_shaders", "0", false},
+        {"Renderer", "build_all_cached_shaders", "false", false},
+        {"Renderer", "use_video_framerate", "false", false},
+        {"Renderer", "use_reactive_flushing", "true", false},
+        {"Renderer", "enable_buffer_history", "false", false},
+        {"Renderer", "render_thread", "true", false},
+        {"Renderer", "skip_cpu_inner_invalidation", "false", false},
+        {"Renderer", "use_asynchronous_shaders", "true", false},
+        {"Renderer", "pin_gpu_threads", "true", false},
+        {"Renderer", "dyna_state", "2", false},
+        {"Renderer", "mesh_shaders", "0", false},
+        {"Renderer", "shader_feedback", "false", false},
+        {"Renderer", "use_graphics_pipeline_library", "true", false},
+        {"Renderer", "frame_pacing_mode", "0", false},
+        {"Renderer", "accelerate_astc", "1", false},
+        {"Renderer", "astc_recompression", "2", false},
+        {"Renderer", "gpu_unswizzle_enabled", "false", false},
+    };
+    // The captured Ultra has 24 GiB. Avoid forcing a 12 GiB guest memory layout
+    // on smaller 8/12 GiB models; remaining game settings can still be seeded.
+    const bool enough_ram = RamGigabytes() >= 14.0;
+    QByteArray contents("; Lichii_Odin: SM8750/Adreno 830 Ocarina recommended settings.\n"
+                        "; Based on one 29 FPS user observation; frame generation on.\n");
+    QByteArray section;
+    for (const OotSetting& entry : settings) {
+        if (entry.requires_large_ram && !enough_ram)
+            continue;
+        const QByteArray target(entry.section);
+        if (target != section) {
+            section = target;
+            contents.append("\n[").append(section).append("]\n");
+        }
+        contents.append(entry.key).append("\\use_global=false\n");
+        contents.append(entry.key).append("\\default=false\n");
+        contents.append(entry.key).append('=').append(entry.value).append('\n');
+    }
+
+    // NewOnly (O_EXCL) guarantees that even a concurrent settings writer is
+    // never overwritten. Do not use an ordinary QSaveFile rename for this case.
+    QFile output(path);
+    if (!output.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
+        say(QStringLiteral("Existing settings preserved or new profile unavailable"));
+        return false;
+    }
+    const qint64 written = output.write(contents);
+    const bool complete = written == contents.size() && output.flush();
+    output.close();
+    if (!complete || !output.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) {
+        output.remove();
+        say(QStringLiteral("Could not safely finish Ocarina preset; no replacement attempted"));
+        return false;
+    }
+    say(QStringLiteral("Created SM8750 Ocarina-only recommended profile (%1 RAM layout)")
+            .arg(enough_ram ? QStringLiteral("12 GiB") : QStringLiteral("system default")));
+    return true;
+#else
+    say(QStringLiteral("This Ocarina preset is only for Linux ARM64 SM8750 systems"));
+    return false;
+#endif
 }
 
 bool SaveCurrentAsDefault(QString* reason) {
