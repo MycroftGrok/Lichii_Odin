@@ -10,6 +10,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QMessageBox>
 #include <QFileSystemWatcher>
 #include <QFutureWatcher>
 #include <QLockFile>
@@ -518,6 +519,148 @@ void Lsfg4Panel::AddToSettings(Spotlight::SettingsPage* page, int category, QWid
         }
     }
     update();
+}
+
+
+bool Lsfg4Panel::ConfigureFromSteam(QWidget* parent, Settings::FrameGenType* chosen) {
+    using VideoCore::FrameGen::GetLosslessDllPath;
+    if (!chosen) {
+        return false;
+    }
+    if (Settings::values.renderer_backend.GetValue() != Settings::RendererBackend::Vulkan) {
+        QMessageBox::warning(parent, tr("Steam Lossless Scaling"),
+                             tr("LSFG requires Vulkan. Select Vulkan in Graphics first."));
+        return false;
+    }
+    // Never stack Lichii's built-in LSFG generator with a separately injected
+    // lsfg-vk Vulkan layer. The two integrations are alternatives.
+    if (qEnvironmentVariableIsSet("ENABLE_LSFG") ||
+        qEnvironmentVariableIsSet("LSFGVK_PROFILE")) {
+        QMessageBox::warning(parent, tr("Steam Lossless Scaling"),
+                             tr("An external lsfg-vk layer is requested by the launch "
+                                "environment. Disable that layer before enabling "
+                                "Lichii's built-in LSFG backend."));
+        return false;
+    }
+
+    const QString destination = QFileInfo(GetLosslessDllPath()).filePath();
+    std::vector<u8> source_bytes;
+    LosslessModels source_models;
+    bool found_file = false;
+    bool found_valid_model = false;
+    // Search existing Steam roots and libraryfolders.vdf mounts; the actual
+    // model is only accepted when the PE shader resources validate.
+    for (const QString& path : Lsfg4::FindSteamModels(Lsfg4::SteamRoots())) {
+        found_file = true;
+        std::vector<u8> candidate;
+        LosslessModels candidate_models;
+        if (ReadLosslessModels(QFileInfo(path).filesystemFilePath(), candidate,
+                               candidate_models) != LosslessStatus::Ok) {
+            continue;
+        }
+        if (!candidate_models.classic && !candidate_models.lsfg4) {
+            continue;
+        }
+        if (!found_valid_model || (candidate_models.lsfg4 && !source_models.lsfg4) ||
+            (candidate_models.classic && candidate_models.lsfg4 &&
+             !(source_models.classic && source_models.lsfg4))) {
+            source_bytes.swap(candidate);
+            source_models = candidate_models;
+            found_valid_model = true;
+        }
+    }
+
+    if (!found_valid_model) {
+        QMessageBox::warning(
+            parent, tr("Steam Lossless Scaling"),
+            found_file
+                ? tr("Lossless Scaling is in a Steam library, but none of its files "
+                     "contain a supported LSFG model. In Steam, choose the lsfg-vk "
+                     "branch under Lossless Scaling > Properties > Betas, update it, "
+                     "and retry. The existing Lichii settings were not changed.")
+                : tr("No Steam Lossless Scaling model was found. Install app 993090 "
+                     "through Steam, choose its lsfg-vk branch under Properties > "
+                     "Betas, and retry. The existing Lichii settings were not changed."));
+        return false;
+    }
+
+    const QFileInfo current(destination);
+    if (current.isSymLink()) {
+        QMessageBox::warning(parent, tr("Steam Lossless Scaling"),
+                             tr("The current Lichii model file is a symlink. "
+                                "Automatic replacement is refused; use the model panel."));
+        return false;
+    }
+
+    std::vector<u8> installed_bytes;
+    LosslessModels installed_models;
+    auto installed_status = ReadLosslessModels(current.filesystemFilePath(),
+                                               installed_bytes, installed_models);
+    // Keep a verified, already-imported model rather than overwrite it with a
+    // different Steam version; manual replacement has a separate backup flow.
+    if (current.exists() && installed_status != LosslessStatus::Ok) {
+        QMessageBox::warning(parent, tr("Steam Lossless Scaling"),
+                             tr("An unreadable or unsupported Lichii Lossless.dll "
+                                "already exists. Use Graphics > Lossless Scaling "
+                                "models to inspect or replace it safely."));
+        return false;
+    }
+
+    if (!current.exists()) {
+        const QString folder = current.absolutePath();
+        if (QFileInfo(folder).isSymLink() || !QDir().mkpath(folder)) {
+            QMessageBox::warning(parent, tr("Steam Lossless Scaling"),
+                                 tr("Could not safely create the Lichii model directory."));
+            return false;
+        }
+        QLockFile lock(destination + QStringLiteral(".lock"));
+        lock.setStaleLockTime(0);
+        if (!lock.tryLock(0)) {
+            QMessageBox::warning(parent, tr("Steam Lossless Scaling"),
+                                 tr("Another LSFG model import is active. Try again after it finishes."));
+            return false;
+        }
+        // Re-check after the lock. Do not overwrite a model created by a
+        // separate Lichii instance while Steam discovery was running.
+        if (QFileInfo::exists(destination)) {
+            QMessageBox::information(parent, tr("Steam Lossless Scaling"),
+                                     tr("Another Lichii instance installed a model. "
+                                        "Review the model panel and try again."));
+            return false;
+        }
+        QSaveFile output(destination);
+        const qint64 size = static_cast<qint64>(source_bytes.size());
+        if (!output.open(QIODevice::WriteOnly) ||
+            output.write(reinterpret_cast<const char*>(source_bytes.data()), size) != size ||
+            !output.commit()) {
+            QMessageBox::warning(parent, tr("Steam Lossless Scaling"),
+                                 tr("Could not import the verified Steam model. "
+                                    "No emulator settings were changed."));
+            return false;
+        }
+        installed_bytes.clear();
+        installed_status = ReadLosslessModels(current.filesystemFilePath(),
+                                               installed_bytes, installed_models);
+        if (installed_status != LosslessStatus::Ok || installed_bytes != source_bytes) {
+            QMessageBox::warning(parent, tr("Steam Lossless Scaling"),
+                                 tr("The imported model failed its post-write validation. "
+                                    "No emulator settings were changed."));
+            return false;
+        }
+    }
+
+    const bool hdr = Settings::values.hdr_mode.GetValue() == Settings::HdrMode::On;
+    if (installed_models.lsfg4 && !hdr) {
+        *chosen = Settings::FrameGenType::Lsfg4;
+    } else if (installed_models.classic) {
+        *chosen = Settings::FrameGenType::Lsfg;
+    } else {
+        QMessageBox::warning(parent, tr("Steam Lossless Scaling"),
+                             tr("This model requires LSFG 4.0 with HDR off, or a "
+                                "Steam model containing LSFG 3.1. No settings changed."));
+        return false;
+    }
+    return true;
 }
 
 void Lsfg4Panel::OpenDialog(QWidget* parent) {

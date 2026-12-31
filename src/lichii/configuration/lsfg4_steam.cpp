@@ -129,10 +129,17 @@ QStringList FindSteamModels(const QStringList& roots) {
     }
     QStringList models;
     for (const QString& library : libraries) {
-        const QString model =
-            SteamFile(library, QStringLiteral("steamapps/common/Lossless Scaling/Lossless.dll"));
-        if (!model.isEmpty()) {
-            models.append(model);
+        // The Steam Linux lsfg-vk beta may ship lsfg-vk.dll rather than
+        // Lossless.dll. Names alone are not trusted: ReadLosslessModels validates
+        // the actual shader resources before any model is used.
+        for (const char* filename : {"lsfg-vk.dll", "Lossless.dll"}) {
+            const QString relative =
+                QStringLiteral("steamapps/common/Lossless Scaling/") +
+                QLatin1String(filename);
+            const QString model = SteamFile(library, relative);
+            if (!model.isEmpty() && !models.contains(model, PathCase)) {
+                models.append(model);
+            }
         }
     }
     return models;

@@ -22,6 +22,9 @@ public:
     explicit Lsfg4Panel(QWidget* parent);
     void SetRequirements(Settings::FrameGenType type, Settings::RendererBackend backend,
                          Settings::HdrMode hdr, bool locked);
+    // One-click Steam setup; verifies models, imports when safe and returns the
+    // supported LSFG backend. Never changes game settings itself.
+    static bool ConfigureFromSteam(QWidget* parent, Settings::FrameGenType* chosen);
     static void OpenDialog(QWidget* parent);
     static void AddToSettings(Spotlight::SettingsPage* page, int category, QWidget* graphics,
                               bool locked);

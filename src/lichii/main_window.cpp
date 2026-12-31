@@ -691,6 +691,32 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     auto* scrape_menu = steam_menu->addMenu(tr("Scrape"));
     auto* config_menu = steam_menu->addMenu(tr("Config"));
     auto* reports_menu = steam_menu->addMenu(tr("Reports"));
+#ifdef HAS_LSFG4
+    auto* auto_lsfg = config_menu->addAction(tr("Auto-configure LSFG from Steam…"));
+    connect(auto_lsfg, &QAction::triggered, this, [this]() {
+        if (emulation_running || boot_in_progress || PcTrial::SettingsLocked()) {
+            QMessageBox::information(this, tr("Steam Lossless Scaling"),
+                                     tr("Stop emulation before configuring LSFG."));
+            return;
+        }
+        Settings::FrameGenType selected{};
+        if (!Lsfg4Panel::ConfigureFromSteam(this, &selected)) {
+            return;
+        }
+        // Change generation only after explicit user action and model validation.
+        // Do not modify the 29-native-FPS Ocarina renderer or power settings.
+        Settings::values.frame_gen_type.SetValue(selected);
+        Settings::values.frame_gen.SetValue(true);
+        config->SaveAllValues();
+        UpdateFrameGenButton();
+        QMessageBox::information(this, tr("Steam Lossless Scaling"),
+                                 selected == Settings::FrameGenType::Lsfg4
+                                     ? tr("LSFG 4.0 is configured from Steam. Start a game and "
+                                          "verify that generated frames appear in the FPS display.")
+                                     : tr("LSFG 3.1 is configured from Steam. Start a game and "
+                                          "verify that generated frames appear in the FPS display."));
+    });
+#endif
     // Created now so completion dialogs can open the viewer without a long
     // output popup. The action is inserted later in its usual menu position.
     auto* view_latest_log = new QAction(tr("View latest log..."), steam_menu);
