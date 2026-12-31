@@ -18,6 +18,7 @@ add_library(video_core STATIC
     buffer_cache/command_arena.h
     buffer_cache/buffer_cache.cpp
     buffer_cache/buffer_cache.h
+    buffer_cache/buffer_keep.h
     buffer_cache/compute_write_grid.h
     buffer_cache/indirect_buffer.h
     buffer_cache/memory_tracker_base.h
@@ -233,7 +234,6 @@ add_library(video_core STATIC
     renderer_vulkan/pipeline_build.h
     renderer_vulkan/draw_params.h
     renderer_vulkan/quad_index_table.h
-    renderer_vulkan/fast_graphics_pipeline.h
     renderer_vulkan/vk_pipeline_library.cpp
     renderer_vulkan/vk_pipeline_library.h
     renderer_vulkan/pipeline_build_failure.cpp
@@ -405,8 +405,11 @@ add_library(video_core STATIC
     shader_warm/shader_archives.h
     shader_warm/shader_warm_builder.cpp
     shader_warm/shader_warm_builder.h
+    shader_warm/warm_defaults.cpp
     shader_warm/warm_records.cpp
     shader_warm/warm_records.h
+    spirv_inline_control.cpp
+    spirv_inline_control.h
     smaa_area_tex.h
     smaa_search_tex.h
     surface.cpp
@@ -441,6 +444,7 @@ add_library(video_core STATIC
     texture_cache/render_targets.h
     texture_cache/samples_helper.h
     texture_cache/stale_pages.h
+    texture_cache/texture_ahead.h
     texture_cache/texture_cache.cpp
     texture_cache/texture_cache.h
     texture_cache/texture_cache_base.h
@@ -602,7 +606,8 @@ list(FILTER emission_sources EXCLUDE REGEX "^shader_recompiler/vtx/")
 list(APPEND emission_sources ${lowering_sources}
      video_core/legends_za_upscale.h video_core/renderer_vulkan/legends_za_padding.h
      video_core/renderer_vulkan/pipeline_shader_emission.h video_core/shader_environment.cpp
-     video_core/shader_environment.h)
+     video_core/shader_environment.h video_core/spirv_inline_control.cpp
+     video_core/spirv_inline_control.h)
 list(REMOVE_DUPLICATES emission_sources)
 list(SORT emission_sources)
 list(TRANSFORM emission_sources PREPEND "${lowering_source_dir}/" OUTPUT_VARIABLE emission_inputs)

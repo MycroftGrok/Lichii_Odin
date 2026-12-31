@@ -210,13 +210,17 @@ struct UserConfig {
     /// This is only used if fastmem_pointer is set.
     std::uint32_t fastmem_address_space_bits = 36;
 
-    // Minimum size is about 8MiB. Maximum size is about 128MiB (arm64 host) or 2GiB (x64 host).
-    // Maximum size is limited by the maximum length of a x86_64 / arm64 jump.
+    // Minimum size is about 8MiB. Maximum is about 2GiB (x86-64).
+    // An ARM64 host uses whole multiples of 128MiB for branch-reachable regions.
     std::uint32_t code_cache_size = 128 * 1024 * 1024;  // bytes
 
-    /// x64 backend: Jits made with the same cache (MakeSharedCodeCache) run each other's code.
-    /// They must emulate one process (same page table and fastmem arena), count no cycles, use
-    /// compact_block_exits and be destroyed together. The first Jit's config sizes the cache.
+    /// ARM64 testing override: nonzero region size in bytes, in multiples of 64KiB,
+    /// at least 2MiB and no more than 128MiB. Zero uses native 128MiB regions.
+    std::uint32_t code_cache_region_size = 0;
+
+    /// x64 and arm64 backends: Jits made with the same cache share generated code.
+    /// They must emulate one process (same page table and fastmem arena) and be
+    /// destroyed together; callback/optimizer configuration must be compatible.
     std::shared_ptr<SharedCodeCache> shared_code_cache;
 
     /// Diagnostics: when set, the x64 backend counts here the dispatcher's C++ block lookups,
@@ -233,8 +237,11 @@ struct UserConfig {
         std::uint64_t blocks_invalidated = 0; ///< arm64 only
         std::uint64_t invalidated_bytes = 0; ///< Code space they keep until a clear (arm64 only)
         std::uint64_t fastmem_recompiles = 0; ///< Fastmem faults that request block invalidation
-        std::uint64_t fastmem_faults = 0; ///< Faults matched to a fastmem access (x64 only)
+        std::uint64_t fastmem_faults = 0; ///< Faults matched to a fastmem access (x64, arm64)
+        std::uint64_t invalidation_requests = 0; ///< Requests to halt JITs for invalidation (arm64)
         std::uint64_t code_bytes = 0; ///< Code cache in use at the last update (arm64 and x64)
+        std::uint64_t far_link_veneers = 0; ///< Inter-region veneers (arm64)
+        std::uint64_t unlinked_far_links = 0; ///< Links without veneer room (arm64)
     };
     Counters* counters = nullptr;
 
@@ -330,6 +337,17 @@ struct UserConfig {
     /// 32-bit instruction) is not zero-extended again by SetW / ZeroExtendWordToLong.
     bool elide_redundant_zext = false;
 
+    /// x64 only. Shorter integer code: X reads take the value of an earlier W write, more producers
+    /// count as zero-extended (bytes, halfwords, immediates, atomics), Add with a left shift by 1-3
+    /// is one LEA that keeps its operands, and %rax is handed out after the callee-saved GPRs.
+    bool integer_codegen = false;
+
+    /// x64 only. Shorter FP and vector code: three-operand AVX forms where the host has them, no
+    /// second clear of upper lanes known to be zero, lane reads that stay in an XMM register, NaN
+    /// handling in far code, and (with reuse_host_flags) FCMP, CBZ and TBZ fused with their branch
+    /// when only register writes lie in between.
+    bool fp_codegen = false;
+
     /// x64 only. Blocks do not save and set up %rbp as a frame pointer (nothing in the JIT
     /// reads it; Windows unwinding does not use it).
     bool omit_block_frame = false;
@@ -359,6 +377,11 @@ struct UserConfig {
     /// flags directly when the flag-setting instruction was emitted right before them, instead
     /// of reloading NZCV from the guest state (the state is still written).
     bool reuse_host_flags = false;
+
+    /// x64 only, for the links with compact_block_exits. A conditional branch whose target needs no
+    /// halt check links to it with the jcc itself, inverted if that is the not-taken side. RET takes
+    /// the PC from the register it was stored from, and AND with 0xff or 0xffff is a movzx.
+    bool branch_codegen = false;
 
     /// x64 only, without cycle counting and with omit_block_frame. BL and BLR become a host
     /// `call` and RET a host `ret` once the guest return address matches the one the call

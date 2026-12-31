@@ -224,6 +224,7 @@ class LevelMeter final : public QWidget {
 public:
     explicit LevelMeter(QProgressBar* source_) : source{source_} {
         setFixedSize(120, 8);
+        setProperty("spotlightTransparent", true);
         connect(source, &QProgressBar::valueChanged, this, [this] { update(); });
     }
 
@@ -595,7 +596,7 @@ void ConfigureDialog::SetGameScope(const QString& title, std::function<void()> o
                          Spotlight::Menu::Heading::Label);
     }
     connect(scope, &QAbstractButton::clicked, menu,
-            [scope, menu] { menu->popup(scope->mapToGlobal(QPoint(0, scope->height()))); });
+            [scope, menu] { menu->popup(scope->mapToGlobal(QPoint(0, scope->height() + 5))); });
 }
 
 void ConfigureDialog::ShowProfiles() {
@@ -884,6 +885,13 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                 {},
                 {QStringLiteral("precache_shaders|%1")
                      .arg(tr("Precache shaders before a game starts")),
+                 QStringLiteral("use_graphics_pipeline_library|%1|%2")
+                     .arg(tr("Shader libraries"),
+                          tr("Faster first-time shader builds; builds graphics shaders from the game files")),
+                 QStringLiteral("shader_warm_threads|%1")
+                     .arg(tr("Shader precache threads")),
+                 QStringLiteral("shader_warm_states|%1")
+                     .arg(tr("Shader state variants")),
                  QStringLiteral("build_all_cached_shaders|%1|%2")
                      .arg(tr("Build all cached shaders first"), tr("Longer start, fewer hitches")),
                  QStringLiteral("native_async_draws|%1")
@@ -928,6 +936,9 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                 {QStringLiteral("fix_bloom_effects|%1|%2")
                      .arg(tr("Fix bloom effects"), tr("For games with incorrect bloom")),
                  QStringLiteral("gpu_unswizzle_enabled|%1").arg(tr("GPU unswizzle")),
+                 QStringLiteral("prepare_textures|%1|%2")
+                     .arg(tr("Prepare textures early"),
+                          tr("Switch 2 games; uses up to 6 GB more video memory")),
                  QStringLiteral("pin_gpu_threads|%1")
                      .arg(tr("Pin GPU threads to their own cores"))},
                 advanced},
@@ -1870,7 +1881,6 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
             // The list's own labels: each language by its own name (ConfigureUi's LanguageName).
             return combo.itemText(index);
         });
-    language_combo->setMinimumWidth(170);
     settings_page->AddAdvancedRow(
         general, QStringLiteral("language_combobox"), tr("Launcher language"),
         tr("Menus and settings. Games use System › Language."), language_combo);

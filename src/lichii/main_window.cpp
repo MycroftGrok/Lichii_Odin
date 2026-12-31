@@ -77,6 +77,7 @@
 #include "lichii/tools_dialog_layout.h"
 #include "lichii/game/game_list.h"
 #include "lichii/game/search_field.h"
+#include "lichii/graphics_start_message.h"
 #include "lichii/mod_store/mod_store_dialog.h"
 #include "lichii/nup_dialogs.h"
 #include "lichii/pc_trial.h"
@@ -327,6 +328,7 @@ static void KeepOnScreen(QWidget* window) {
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
 #include "video_core/shader_notify.h"
+#include "video_core/video_core.h"
 #ifdef EGLANTINE_STREAMLINE
 #include "video_core/vulkan_common/streamline.h"
 #include "video_core/vulkan_common/streamline_frame_gen.h"
@@ -336,6 +338,7 @@ static void KeepOnScreen(QWidget* window) {
 
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cstdlib>
 #include <mutex>
 #include <thread>
@@ -1834,6 +1837,9 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     if (HandheldProfiles::MaybeSeedOcarinaSm8750(&odin_oot_preset_status)) {
         LOG_INFO(Frontend, "{}", odin_oot_preset_status.toStdString());
     }
+    // On a first-run Odin 3 the generated placeholder SDL mapping is not a
+    // deliberate user choice. Let verified built-in controls become P1.
+    ControllerRouting::EnableOdinFirstLaunchDefault(first_start);
     // Preserve validated Odin idle-only P1/P2 routing. Active games are never remapped.
     auto* odin_controller_timer = new QTimer(this);
     odin_controller_timer->setInterval(2500);
@@ -1853,6 +1859,9 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         }
     });
     odin_controller_timer->start();
+    if (input_subsystem) {
+        input_subsystem->PumpEvents(true);  // enumerate the bridge before first routing
+    }
     if (!emulation_running && !boot_in_progress && input_subsystem &&
         ControllerRouting::MaybeApply(*input_subsystem, *QtCommon::system)) {
         config->SaveAllValues();
@@ -2802,6 +2811,7 @@ void MainWindow::InitializeWidgets() {
                                         .big_picture = big_picture_action},
                                        content);
     ui->horizontalLayout->addWidget(launcher);
+    launcher->SetGameWindow(render_window);
     if (const auto* const news = bug_reporter->News()) {
         launcher->SetSettingsDot(news->HasUnseen());
     }
@@ -3417,6 +3427,11 @@ void MainWindow::InitializeWidgets() {
                   {ui->action_Show_Performance_Overlay, "Toggle Performance Overlay"}});
     connect(ingame_bar, &Spotlight::InGameBar::ExpandRequested, ui->action_Show_Status_Bar,
             &QAction::trigger);
+    connect(ingame_bar, &Spotlight::InGameBar::ConsoleModeToggleRequested, this,
+            &MainWindow::OnToggleDockedMode);
+    connect(ingame_bar, &Spotlight::InGameBar::SpeedLimitToggleRequested, speed_limit_action,
+            &QAction::trigger);
+    ingame_bar->SetConsoleModeEnabled(!PcTrial::SettingsLocked());
     auto* shaders = ingame_bar->Shaders();
     connect(shaders, &Spotlight::ShaderChip::AboutToOpen, this, [shaders] {
         const u64 program = QtCommon::system->GetApplicationProcessProgramID();
@@ -4252,6 +4267,7 @@ void MainWindow::UpdateMenuState() {
     speed_limit_action->setEnabled(can_change_speed);
     turbo_action->setEnabled(can_change_speed);
     slow_action->setEnabled(can_change_speed);
+    UpdateSpeedStatus();
     ingame_menu_action->setEnabled(emulation_running);
 
     ui->action_Firmware_From_Folder->setEnabled(!emulation_running);
@@ -4263,7 +4279,8 @@ void MainWindow::UpdateMenuState() {
         action->setEnabled(is_firmware_available && !emulation_running);
     }
 
-    ui->action_Capture_Screenshot->setEnabled(emulation_running && !is_paused);
+    ui->action_Capture_Screenshot->setEnabled(emulation_running && !is_paused &&
+                                              !QtCommon::system->IsShuttingDown());
 
     if (emulation_running && is_paused) {
         ui->action_Pause->setText(tr("&Continue"));
@@ -4602,12 +4619,9 @@ bool MainWindow::LoadROM(const QString& filename, Service::AM::FrontendAppletPar
             break;
         case Core::SystemResultStatus::ErrorVideoCore:
             reason = "video_core";
-            QMessageBox::critical(
-                this, tr("An error occurred initializing the video core."),
-                tr("This is usually caused by outdated GPU drivers. "
-                   "Please see the log for more details. See: "
-                   "<a href='https://git.eden-emu.dev/eden-emu/eden/src/branch/master/docs/user/HowToAccessLogs.md'>"
-                   "How to access log files</a>."));
+            QMessageBox::critical(this, tr("Lichii could not start graphics"),
+                                  GraphicsStartMessage(VideoCore::g_start_failure,
+                                                       vk_device_records.size()));
             break;
         default:
             if (result > Core::SystemResultStatus::ErrorLoader) {
@@ -5315,6 +5329,7 @@ bool MainWindow::OnShutdownBegin() {
     if (!emulation_running) {
         return false;
     }
+    ui->action_Capture_Screenshot->setEnabled(false);
 
     // Closing Lichii itself (e.g. Alt+F4) leaves from fullscreen; only Stop returns to the list.
     if ((ui->action_Fullscreen->isChecked() || ingame_fullscreen) && !close_pending) {
@@ -6893,6 +6908,7 @@ void MainWindow::OnSaveConfig() {
 void MainWindow::ErrorDisplayDisplayError(QString error_code, QString error_text) {
     error_applet = new OverlayDialog(render_window, *QtCommon::system, error_code, error_text,
                                      QString{}, tr("OK"), Qt::AlignLeft | Qt::AlignVCenter);
+    error_applet->addAction(ui->action_Report_Bug);
     SCOPE_EXIT {
         error_applet->deleteLater();
         error_applet = nullptr;
@@ -9106,6 +9122,27 @@ QString GameTitleName(const std::string& game_path) {
     }
     return QFileInfo(QString::fromStdString(game_path)).completeBaseName();
 }
+/// The game's own shader_warm_states value, else the active global value.
+u32 EffectiveShaderWarmStates(u64 title_id) {
+    const u32 default_states = Settings::values.shader_warm_states.GetDefault();
+    const auto parse = [default_states](const std::string& text) -> u32 {
+        if (text.empty()) {
+            return default_states;
+        }
+        try {
+            return std::clamp(static_cast<u32>(std::stoll(text)), 1u, 32u);
+        } catch (const std::exception&) {
+            return default_states;
+        }
+    };
+    if (title_id != 0) {
+        if (const auto value = Config::LoadGameValue(fmt::format("{:016X}", title_id),
+                                                     Settings::values.shader_warm_states)) {
+            return parse(*value);
+        }
+    }
+    return Settings::values.shader_warm_states.GetValue(true);
+}
 } // namespace
 
 /// Opens the shader precache dialog for the game and starts the build, or brings a running one to
@@ -9135,8 +9172,9 @@ void MainWindow::OnGameListPrepareShaderWarm(u64 program_id, const std::string& 
     if (std::error_code ec; std::filesystem::is_directory(path, ec)) {
         path /= "main";
     }
-    shader_warm_dialog =
-        new ShaderWarmDialog(*QtCommon::system, path, program_id, GameTitleName(game_path), this);
+    shader_warm_dialog = new ShaderWarmDialog(
+        *QtCommon::system, path, program_id, GameTitleName(game_path), this,
+        EffectiveShaderWarmStates(program_id));
     connect(shader_warm_dialog, &QDialog::finished, shader_warm_dialog, &QObject::deleteLater);
     shader_warm_dialog->ShowWithControllerFocus();
     shader_warm_dialog->Start();
@@ -9179,8 +9217,19 @@ void MainWindow::PrepareShaderPrecache(u64 title_id, const std::filesystem::path
         !Settings::values.use_disk_shader_cache.GetValue()) {
         return;
     }
-    const auto stale = ShaderWarm::WarmFilesStale(warm_file);
-    const bool pending = ShaderWarm::WarmPending(title_id);
+    const auto graphics_warm_file = ShaderWarm::GraphicsWarmPath(title_id);
+    const bool use_libraries = Settings::values.use_graphics_pipeline_library.GetValue();
+    auto stale = ShaderWarm::WarmFilesStale(warm_file);
+    bool pending = ShaderWarm::WarmPending(title_id);
+    if (use_libraries) {
+        if (!std::filesystem::exists(graphics_warm_file) ||
+            !std::filesystem::exists(ShaderWarm::WarmMarkerPath(graphics_warm_file))) {
+            pending = true;
+        }
+        if (const auto graphics_stale = ShaderWarm::WarmFilesStale(graphics_warm_file)) {
+            stale = graphics_stale;
+        }
+    }
     if (!pending && !stale) {
         // Precached before: the renderer runs it again only when the driver or the file changed.
         ShaderWarm::RequestWarmBeforeStart(true);
@@ -9190,10 +9239,10 @@ void MainWindow::PrepareShaderPrecache(u64 title_id, const std::filesystem::path
         QMessageBox box(QMessageBox::Question, tr("Precache Shaders"),
                         tr("The shaders of this game are not precached yet. Precache them now?\n\n"
                            "The game starts when they are done. The first time, the game files "
-                           "are read and their compute shaders are built on every CPU thread, "
-                           "which takes a few minutes. Later launches only build what is new, "
-                           "until the GPU driver changes. The loading screen has a Skip "
-                           "button.\n\n"
+                           "are read and their compute shaders (and, with Shader libraries, their "
+                           "graphics shaders) are built on every CPU thread, which takes a few "
+                           "minutes. Later launches only build what is new, until the GPU driver "
+                           "changes. The loading screen has a Skip button.\n\n"
                            "You can change this in Settings › Graphics › Advanced › Shaders."),
                         QMessageBox::NoButton, this);
         QPushButton* const precache = box.addButton(tr("Precache now"), QMessageBox::AcceptRole);
@@ -9210,7 +9259,8 @@ void MainWindow::PrepareShaderPrecache(u64 title_id, const std::filesystem::path
     if (stale) {
         LOG_INFO(Frontend, "Shader precache for {:016x}: {}, building it", title_id, *stale);
         ShaderWarmDialog dialog(*QtCommon::system, game_path, title_id,
-                                GameTitleName(Common::FS::PathToUTF8String(game_path)), this);
+                                GameTitleName(Common::FS::PathToUTF8String(game_path)), this,
+                                EffectiveShaderWarmStates(title_id));
         connect(&dialog, &ShaderWarmDialog::BuildFinished, &dialog, [&dialog](bool ok) {
             if (ok) {
                 dialog.accept();
@@ -9490,8 +9540,10 @@ void MainWindow::OnCreateHomeMenuApplicationMenuShortcut() {
 }
 
 void MainWindow::OnCaptureScreenshot() {
-    if (QtCommon::emu_thread == nullptr || !QtCommon::emu_thread->IsRunning())
+    if (!QtCommon::emu_thread || !QtCommon::emu_thread->IsRunning() ||
+        QtCommon::system->IsShuttingDown()) {
         return;
+    }
 
     const u64 title_id = QtCommon::system->GetApplicationProcessProgramID();
     const auto screenshot_path =
@@ -10046,8 +10098,10 @@ void MainWindow::UpdateStatusBar() {
     if (!fpsSuffix.isEmpty())
         fpsText = fpsText % QStringLiteral(" (%1)").arg(fpsSuffix);
 
-    QStringList status{fpsText, tr("Frame: %1 ms").arg(results.frametime * 1000.0, 0, 'f', 2),
+    const double frame_ms = results.frametime * 1000.0;
+    QStringList status{fpsText, Spotlight::InGameBar::FrameTimeDetail(frame_ms),
                        tr("Scale: %1×").arg(Settings::values.resolution_info.up_factor)};
+    status.removeAll(QString{});
     const bool limited = Settings::SpeedLimitEnabled();
     const auto speed_limit = Settings::SpeedLimit();
     if (!Settings::values.use_multi_core.GetValue()) {
@@ -10061,11 +10115,9 @@ void MainWindow::UpdateStatusBar() {
     }
     session_status_text = status.join(QStringLiteral(" · "));
     const bool at_target = limited && std::abs(results.emulation_speed * 100.0 - speed_limit) < 3.0;
-    ingame_bar->SetSpeedStatus(!limited           ? tr("Speed unlocked")
-                               : speed_limit != 100 ? tr("Speed %1%").arg(speed_limit)
-                                                    : QString{});
-    ingame_bar->SetStats(results.average_game_fps, frame_gen_fps, results.frametime * 1000.0,
-                         at_target, session_status_text);
+    UpdateSpeedStatus();
+    ingame_bar->SetStats(results.average_game_fps, frame_gen_fps, frame_ms, at_target,
+                         session_status_text);
     UpdateInGameGraphicsSummary();
 }
 
@@ -10403,7 +10455,8 @@ void MainWindow::AutoAssignSingleController() {
     }
     last_controller_autodetect = now;
 
-    AutoAssignController(QtCommon::system->HIDCore(), *input_subsystem, controller_autodetect_key);
+    AutoAssignController(QtCommon::system->HIDCore(), *input_subsystem,
+                         controller_autodetect_state);
 }
 
 void MainWindow::HideMouseCursor() {
@@ -10557,6 +10610,16 @@ void MainWindow::SetFPSSuffix() {
         m_fpsSuffix = limited ? QString{} : tr("Unlocked");
         break;
     }
+    UpdateSpeedStatus();
+}
+
+void MainWindow::UpdateSpeedStatus() {
+    const bool limited = Settings::SpeedLimitEnabled();
+    const auto speed_limit = Settings::SpeedLimit();
+    ingame_bar->SetSpeedStatus(!limited             ? tr("Speed unlocked")
+                               : speed_limit != 100 ? tr("Speed %1%").arg(speed_limit)
+                                                    : QString{});
+    ingame_bar->SetSpeedLimit(limited, speed_limit_action->isEnabled());
 }
 
 bool MainWindow::ConfirmClose() {

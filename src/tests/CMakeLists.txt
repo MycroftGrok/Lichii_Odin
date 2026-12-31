@@ -47,6 +47,7 @@ add_executable(tests
     video_core/frame_dump_readback.cpp
     video_core/frame_gen_generations.cpp
     video_core/frame_pacer.cpp
+    video_core/spirv_inline_control.cpp
     video_core/nx2_stutter_trace.cpp
     video_core/depth_image_reuse.cpp
     video_core/back_idle_trace.cpp
@@ -240,6 +241,7 @@ add_executable(tests
     video_core/ampere_logged_numeric.cpp
     video_core/ampere_logged_textures.cpp
     video_core/native_texture_header_index.cpp
+    video_core/texture_ahead.cpp
     video_core/texture_alias_ticks.cpp
     video_core/texture_cache_gob_layout.cpp
     video_core/image_view_slots.cpp
@@ -307,6 +309,7 @@ add_executable(tests
     video_core/nx2_render_follower.cpp
     video_core/nx2_lend_stats.cpp
     video_core/buffer_arena.cpp
+    video_core/buffer_keep.cpp
     video_core/nx2_render_view.cpp
     video_core/gpu_written_pages.cpp
     video_core/nx2_semaphore_mirror.cpp
@@ -675,7 +678,18 @@ if (TARGET dynarmic::dynarmic)
     target_sources(tests PRIVATE core/jit_fp_branch.cpp)
 
     target_sources(tests PRIVATE core/jit_and_masks.cpp)
-    # The shared code cache is x64 only.
+    # The ARM64 shared JIT code cache uses the portable shared-cache tests.
+    if (ARCHITECTURE_arm64)
+        target_sources(tests PRIVATE core/jit_shared_cache.cpp)
+        if (DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
+            set_property(SOURCE core/jit_shared_cache.cpp APPEND PROPERTY
+                COMPILE_DEFINITIONS DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
+        endif()
+        add_executable(jit_shared_cache_tests EXCLUDE_FROM_ALL core/jit_shared_cache.cpp)
+        target_link_libraries(jit_shared_cache_tests PRIVATE common dynarmic::dynarmic
+            Catch2::Catch2WithMain Threads::Threads)
+    endif()
+    # x64 shared-cache tests also exercise platform-specific static-code paths.
     if (ARCHITECTURE_x86_64)
         target_sources(tests PRIVATE common/x64_call_reach.cpp core/jit_vector_min_max.cpp)
 
@@ -957,8 +971,14 @@ if (NOT ANDROID)
                                  input_common/dualsense_haptics.cpp
                                  input_common/joycon_subcommand_response.cpp
                                  input_common/rumble_mapping.cpp
+                                 input_common/steam_input_gyro.cpp
                                  input_common/switch2_protocol.cpp)
     target_link_libraries(tests PRIVATE SDL3::SDL3)
+
+    add_executable(steam_input_gyro_tests input_common/steam_input_gyro.cpp)
+    target_link_libraries(steam_input_gyro_tests PRIVATE input_common common SDL3::SDL3
+                                                         Catch2::Catch2WithMain)
+    add_test(NAME steam_input_gyro_tests COMMAND steam_input_gyro_tests)
 
     if (ENABLE_CUBEB AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_sources(tests PRIVATE audio_core/cubeb_alsa.cpp)

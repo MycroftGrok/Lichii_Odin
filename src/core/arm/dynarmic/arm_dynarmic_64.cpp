@@ -36,7 +36,7 @@ namespace {
 std::array<Dynarmic::A64::UserConfig::Counters, Hardware::NUM_CPU_CORES> g_jit_counters{};
 // EDEN_NX2_STUTTER_TRACE: each core's counters already added to the stutter trace.
 std::array<Dynarmic::A64::UserConfig::Counters, Hardware::NUM_CPU_CORES> g_jit_traced{};
-#ifdef ARCHITECTURE_x86_64
+#if defined(ARCHITECTURE_x86_64) || defined(ARCHITECTURE_arm64)
 // A core sharing emitted code must refetch its cached code page after another core invalidates it.
 std::atomic<u64> g_code_invalidations{1};
 #endif
@@ -581,6 +581,9 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         // W-register writes and zero-extends of values a 32-bit instruction produced skip the
         // second `mov r32, r32`.
         config.elide_redundant_zext = true;
+        // Shifted adds become one LEA, X reads see an earlier W write without a trip through the
+        // guest state, and results no longer overwrite an operand that is still needed.
+        config.integer_codegen = true;
         // ldr/str of an S or D register: one XMM load or store instead of a trip through a GPR.
         config.fp_memory_in_xmm = true;
         // ldr/str [xN, #imm]: the immediate goes into the fastmem addressing mode instead of a
@@ -610,6 +613,13 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
         // address: the CPU's return predictor predicts guest returns instead of one shared
         // indirect jump through the return stack buffer (multicore only, no cycle counter).
         config.host_call_return = !config.enable_cycle_counting;
+        // Scalar FP and vector results go to a free register instead of overwriting an operand,
+        // known clear upper lanes are not cleared again, and FCMP, CBZ and TBZ fuse with the branch
+        // across register writes in between.
+        config.fp_codegen = true;
+        // A conditional branch links straight to its target with one jcc, and RET reads the PC from
+        // the register it was just written from.
+        config.branch_codegen = true;
         // One code cache for all cores of the process: a block is compiled once, not per core
         // (72-74% of the six caches' code was duplicated in Ocarina of Time). 1 GiB of address
         // space, committed as used.
@@ -619,6 +629,15 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
             config.code_cache_size = std::uint32_t(1_GiB);
             m_cb->code_generation = &g_code_invalidations;
         }
+    }
+#elif defined(ARCHITECTURE_arm64)
+    // Share JIT code only when all cores have compatible ARM64 execution options.
+    if (m_shared_code_cache && !config.enable_cycle_counting && page_table &&
+        !config.check_halt_on_memory_access &&
+        Settings::values.cpu_accuracy.GetValue() != Settings::CpuAccuracy::Paranoid) {
+        config.shared_code_cache = m_shared_code_cache;
+        config.code_cache_size = std::uint32_t(512_MiB);
+        m_cb->code_generation = &g_code_invalidations;
     }
 #endif
     m_shared_code_cache = config.shared_code_cache;

@@ -39,6 +39,7 @@
 #include "video_core/texture_cache/pending_download.h"
 #include "common/thread_worker.h"
 #include "video_core/compatible_formats.h"
+#include "video_core/buffer_cache/buffer_keep.h"
 #include "video_core/buffer_cache/read_trap_tracker.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
@@ -54,6 +55,7 @@
 #include "video_core/texture_cache/render_targets.h"
 #include "video_core/texture_cache/sampled_views.h"
 #include "video_core/texture_cache/stale_pages.h"
+#include "video_core/texture_cache/texture_ahead.h"
 #include "video_core/texture_cache/types.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/texture_cache/writeback_ranges.h"
@@ -357,6 +359,12 @@ public:
 
     /// Notify the cache that a new frame has been queued
     void TickFrame();
+
+    /// Packed budget and expected_memory threshold for Switch 2 buffer retention, as last
+    /// computed, or BufferKeep::NoRoom. Any thread.
+    [[nodiscard]] u64 BuffersHint() const noexcept {
+        return buffers_hint.load(std::memory_order_relaxed);
+    }
 
     /// Where the guest CPU writes into GPU-written memory that were collected but not applied yet
     /// come from (as BufferCache::SetPendingCpuWrites): the collector's write-backs must not write
@@ -1019,6 +1027,9 @@ private:
     /// The image's allocation size where the runtime reports one, else ImageMemoryBytes.
     u64 ImageAllocationBytes(const Image& image) const;
 
+    template <typename Func>
+    void ForEachTracedImage(Func&& func);
+
     void QueueAsyncDecode(Image& image, ImageId image_id);
     void ScheduleAsyncDecode(AsyncDecodeContext* decode, size_t out_size,
                              const boost::container::small_vector<BufferImageCopy, 16>& copies,
@@ -1266,6 +1277,42 @@ private:
     /// The CPU address an image at gpu_addr is keyed by: its backing, or a fixed stand-in.
     [[nodiscard]] std::optional<DAddr> ImageCpuAddress(GPUVAddr gpu_addr, size_t size) const;
 
+    /// Textures made before the first draw that uses them (texture_ahead.h). Their memory is left
+    /// out of total_used_memory until a draw takes them: they have a limit of their own, and must
+    /// not make the collector delete images in use.
+    struct {
+        TextureAhead::Table table;
+        std::vector<TextureAhead::Prepared> images;
+        u64 allocation_limit{}; ///< Nonzero only while creating a speculative view
+        u64 held{};         ///< Device memory of `images`
+        u64 limit{};        ///< What they may hold now; 0 = make none
+        u64 budget{};       ///< The driver's, read now and then
+        u64 paused_until{}; ///< frame_tick; device memory ran out
+        size_t checked{};   ///< The place in `images` last checked for changes
+        u32 usage_revision{}; ///< Changes when driver usage replaces the estimate
+        u32 made_by_draws{};
+        bool busy{};          ///< The last frame's draws made some themselves
+        bool due{};           ///< This frame's step is still to be done
+        bool drops{};         ///< An image is marked to be deleted
+        bool short_of_room{}; ///< One beside those being drawn waits for room
+        TextureAhead::Counts counts;
+    } ahead;
+    /// Makes textures ahead for up to FrameNanoseconds.
+    void PrepareTexturesAhead();
+    /// False when the texture is to be the first of a frame and isn't.
+    bool MakeTextureAhead(u32 index, u64 hash, const TICEntry& header, bool first);
+    /// The end of a frame. `no_memory`: device memory ran out or came under pressure in it.
+    void TickTexturesAhead(bool no_memory);
+    void TickTexturesAhead(bool no_memory, u64 most_ahead);
+    /// A draw read a changed table entry and looked its texture up.
+    void NoteTextureDrawn(u32 index, const TICEntry& header, bool made);
+    /// Whether the image doesn't hold what one made now would.
+    [[nodiscard]] static bool IsPreparedImageOutdated(const ImageBase& image);
+    /// The image is in use (`used`) or about to be deleted: takes it from the list.
+    void ReleasePreparedImage(ImageBase& image, bool used);
+    void DropPreparedImage(ImageId image_id);
+    void DropPreparedImagesIn(DAddr cpu_addr, u64 size);
+
     bool has_deleted_images = false;
     std::vector<ImageId>* prepare_log{}; ///< LogPrepares
     bool prepare_log_dry{};
@@ -1286,6 +1333,7 @@ private:
     u64 minimum_memory;
     u64 expected_memory;
     u64 critical_memory;
+    std::atomic<u64> buffers_hint{BufferKeep::NoRoom}; ///< BuffersHint
     size_t gpu_unswizzle_maxsize = 0;
     size_t swizzle_chunk_size = 0;
     u32 swizzle_slices_per_batch = 0;

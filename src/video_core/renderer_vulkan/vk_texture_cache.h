@@ -191,6 +191,10 @@ public:
         return memory_allocator.FailedImages();
     }
 
+    u32 FailedPreparations() const noexcept {
+        return memory_allocator.FailedPreparations();
+    }
+
     /// Device-local bytes placed in host memory since the last call (see MemoryAllocator).
     u64 TakeSpilledBytes() const noexcept {
         return memory_allocator.TakeSpilledBytes();
@@ -203,6 +207,8 @@ public:
 
     /// True when ASTC is re-compressed to BC3 and opaque images may use BC1 instead.
     bool UseOpaqueAstcFormat() const;
+
+    [[nodiscard]] bool CanPrepareTexture(const VideoCommon::ImageInfo& info) const;
 
     bool CanDownloadMsaa(const VideoCommon::ImageInfo& info) const;
 
@@ -774,7 +780,7 @@ struct ImagePoolKey {
 class Image : public VideoCommon::ImageBase {
 public:
     explicit Image(TextureCacheRuntime&, const VideoCommon::ImageInfo& info, GPUVAddr gpu_addr,
-                   VAddr cpu_addr);
+                   VAddr cpu_addr, u64 preparation_limit = 0);
     explicit Image(const VideoCommon::NullImageParams&);
 
     ~Image();
@@ -850,6 +856,10 @@ public:
     /// Where the image's memory lies, for the collector (TextureCache::RunGarbageCollector).
     [[nodiscard]] vk::Image::MemoryBlock MemoryBlock() const noexcept {
         return original_image.GetMemoryBlock();
+    }
+
+    [[nodiscard]] u64 ScaledAllocationBytes() const noexcept {
+        return scaled_image.GetMemoryBlock().size;
     }
 
     /// Returns true when the image is already initialized

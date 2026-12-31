@@ -738,7 +738,7 @@ void ConfigurePerGame::BuildSettings() {
         auto* global =
             menu.addAction(Spotlight::Icon(u"globe", Color::MenuInk(), 16), tr("Global settings"));
         menu.addAction(Spotlight::Icon(u"check", Color::Accent(), 16), game_title);
-        if (menu.exec(scope->mapToGlobal(QPoint(0, scope->height()))) == global) {
+        if (menu.exec(scope->mapToGlobal(QPoint(0, scope->height() + 5))) == global) {
             open_global(false);
         }
     });
@@ -1003,6 +1003,8 @@ void ConfigurePerGame::BuildSettings() {
         {tr("Shaders"),
          {},
          {row("precache_shaders", tr("Precache shaders before a game starts")),
+          row("shader_warm_threads", tr("Shader precache threads")),
+          row("shader_warm_states", tr("Shader state variants")),
           row("build_all_cached_shaders", tr("Build all cached shaders first")),
           row("native_async_draws", tr("Switch 2 draws with unbuilt shaders")),
           row(">native_pipeline_wait_ms", tr("Wait per frame")),
@@ -1037,6 +1039,8 @@ void ConfigurePerGame::BuildSettings() {
          tr("Changing these from their default may cause issues"),
          {row("fix_bloom_effects", tr("Fix bloom effects")),
           row("gpu_unswizzle_enabled", tr("GPU unswizzle")),
+          row("prepare_textures", tr("Prepare textures early"),
+              tr("Switch 2 games; uses up to 6 GB more video memory")),
           row("pin_gpu_threads", tr("Pin GPU threads to their own cores"))},
          advanced_chip},
         {tr("HDR"),
@@ -1361,6 +1365,7 @@ void ConfigurePerGame::BuildArtworkPage(int category) {
         icon_layout->addWidget(edit_in_file, 0, Qt::AlignLeft);
     }
     side->addWidget(icon_controls);
+    side->addStretch();
     top->addLayout(side, 1);
     layout->addLayout(top);
 

@@ -13,6 +13,9 @@ namespace ControllerRouting {
 // merely on the "Xbox" or "Steam" display name. No privileged access required.
 bool PreferExternal();
 bool AutomaticEnabled();
+// At first startup of a verified Odin 3, seed the built-in gamepad as P1 even
+// if the stock generated controller mapping contains a stale SDL identity.
+void EnableOdinFirstLaunchDefault(bool first_start);
 void SetPreferExternal(bool enabled);
 void SetAutomaticEnabled(bool enabled);
 void ResetToStock();
