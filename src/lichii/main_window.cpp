@@ -1802,12 +1802,6 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         QtCommon::system->ApplySettings();
         config->SaveAllValues();
     }
-    // Safe Ocarina-only default on Linux SM8750/Adreno 830. Existing game INI
-    // is never overwritten. This does not change emulator-wide defaults.
-    QString odin_oot_preset_status;
-    if (HandheldProfiles::MaybeSeedOcarinaSm8750(&odin_oot_preset_status)) {
-        LOG_INFO(Frontend, "{}", odin_oot_preset_status.toStdString());
-    }
     // Preserve validated Odin idle-only P1/P2 routing. Active games are never remapped.
     auto* odin_controller_timer = new QTimer(this);
     odin_controller_timer->setInterval(2500);
