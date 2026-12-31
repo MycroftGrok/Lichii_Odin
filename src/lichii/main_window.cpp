@@ -1836,6 +1836,9 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     if (HandheldProfiles::MaybeSeedOcarinaSm8750(&odin_oot_preset_status)) {
         LOG_INFO(Frontend, "{}", odin_oot_preset_status.toStdString());
     }
+    // On a first-run Odin 3 the generated placeholder SDL mapping is not a
+    // deliberate user choice. Let verified built-in controls become P1.
+    ControllerRouting::EnableOdinFirstLaunchDefault(first_start);
     // Preserve validated Odin idle-only P1/P2 routing. Active games are never remapped.
     auto* odin_controller_timer = new QTimer(this);
     odin_controller_timer->setInterval(2500);
@@ -1855,6 +1858,9 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         }
     });
     odin_controller_timer->start();
+    if (input_subsystem) {
+        input_subsystem->PumpEvents(true);  // enumerate the bridge before first routing
+    }
     if (!emulation_running && !boot_in_progress && input_subsystem &&
         ControllerRouting::MaybeApply(*input_subsystem, *QtCommon::system)) {
         config->SaveAllValues();

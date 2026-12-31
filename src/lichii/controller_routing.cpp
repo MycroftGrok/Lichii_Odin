@@ -29,6 +29,8 @@ namespace {
 // Suppresses reconfiguration for the remainder of this process after a user
 // selects Lichii stock defaults. The next launch is allowed to use detection.
 bool suppress_auto_after_stock_reset = false;
+// Process-local first-start request; no persistent override of manual mappings.
+bool allow_odin_first_start_assignment = false;
 
 struct Candidate {
     Common::ParamPackage device;
@@ -336,7 +338,8 @@ bool ExistingControllerMappings() {
     return false;
 }
 
-QString Signature(const ScanResult& result, bool prefer_external) {
+QString Signature(const ScanResult& result, bool prefer_external,
+                  const InputCommon::InputSubsystem& input) {
     QByteArray payload(prefer_external ? "external" : "internal");
     for (const auto& d : result.devices) {
         payload.append('\n');
@@ -347,6 +350,10 @@ QString Signature(const ScanResult& result, bool prefer_external) {
         payload.append(QByteArray::fromStdString(d.device.Get("port", "")));
         payload.append(':');
         payload.append(d.built_in ? 'I' : 'E');
+        // Motion availability may appear after SDL enables the sensor. Make
+        // the automatic mapper refresh only when capabilities genuinely change.
+        payload.append(':');
+        payload.append(QByteArray::number(input.GetMotionMappingForDevice(d.device).size()));
     }
     return QString::fromLatin1(
         QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex());
@@ -384,6 +391,20 @@ void MapPlayer(std::size_t index, const Candidate* candidate,
 } // namespace
 
 namespace ControllerRouting {
+void EnableOdinFirstLaunchDefault(bool first_start) {
+    allow_odin_first_start_assignment = false;
+#ifdef Q_OS_LINUX
+    if (!first_start)
+        return;
+    const QString compatible = ReadSmall(QStringLiteral("/proc/device-tree/compatible")).toLower();
+    // A confirmed Odin 3 platform only; never infer from an external Steam
+    // controller's marketing name or reuse an Odin 2 profile.
+    allow_odin_first_start_assignment =
+        compatible.contains(QStringLiteral("ayn,odin3")) &&
+        compatible.contains(QStringLiteral("qcom,sm8750"));
+#endif
+}
+
 bool PreferExternal() {
     QSettings prefs = Preferences();
     return prefs.value(QStringLiteral("prefer_external_player_1"), true).toBool();
@@ -618,13 +639,18 @@ bool MaybeApply(const InputCommon::InputSubsystem& input, Core::System& system,
     const QString last_p1 = prefs.value(QStringLiteral("last_p1_hash")).toString();
     const QString last_p2 = prefs.value(QStringLiteral("last_p2_hash")).toString();
     const bool takeover = prefs.value(QStringLiteral("explicit_takeover"), false).toBool();
-    if (!takeover && last_p1.isEmpty() && ExistingControllerMappings()) {
+    const bool safe_odin_first_start = allow_odin_first_start_assignment &&
+        !scan.devices.empty() &&
+        std::any_of(scan.devices.begin(), scan.devices.end(),
+                    [](const Candidate& d) { return d.built_in; });
+    if (!takeover && !safe_odin_first_start && last_p1.isEmpty() &&
+        ExistingControllerMappings()) {
         // Preserve user consent; this check only pauses routing.
         say(QStringLiteral("Existing manual gamepad configuration preserved; enable auto assignment explicitly"));
         return false;
     }
     const bool prefer = prefs.value(QStringLiteral("prefer_external_player_1"), true).toBool();
-    const QString sig = Signature(scan, prefer);
+    const QString sig = Signature(scan, prefer, input);
     const bool topology_unchanged =
         sig == prefs.value(QStringLiteral("last_signature")).toString();
 
@@ -688,6 +714,7 @@ bool MaybeApply(const InputCommon::InputSubsystem& input, Core::System& system,
 
     MapPlayer(0, p1, input);
     MapPlayer(1, p2, input);
+    allow_odin_first_start_assignment = false;
     system.HIDCore().ReloadInputDevices();
     prefs.setValue(QStringLiteral("last_signature"), sig);
     prefs.setValue(QStringLiteral("last_p1_hash"), PlayerHash(0));

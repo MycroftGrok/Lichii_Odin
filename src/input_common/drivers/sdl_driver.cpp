@@ -261,6 +261,13 @@ static SDL_Joystick* odin_deck_joystick{};
 static int odin_deck_fd{-1};
 static std::thread odin_deck_reader;
 static std::atomic<bool> odin_deck_stop{false};
+// Motion is exposed only by this verified InputPlumber deck-uhid bridge. It
+// follows SDL3's Steam Deck sensor units, without touching the host's IMU.
+static std::atomic<bool> odin_deck_sensors_enabled{false};
+static std::atomic<bool> odin_deck_motion_reported{false};
+static constexpr SDL_VirtualJoystickSensorDesc odin_deck_sensor_desc[] = {
+    {SDL_SENSOR_GYRO, 0.0f}, {SDL_SENSOR_ACCEL, 0.0f},
+};
 static std::string odin_deck_verified_path;
 
 static bool OdinDeckModeEnabled() {
@@ -342,12 +349,47 @@ static void OdinDeckReadLoop() {
                     static_cast<Sint16>(std::min(v, 32767u)));
             }
         }
+        // Steam Deck InputPlumber UHID report: accelerometer is s16le at
+        // offsets 24/26/28 and gyro at 30/32/34. SDL's native Steam Deck
+        // driver uses X,Z,-Y axis order and 2000 dps / 2g full scale.
+        // A zeroed IMU block means the underlying InputPlumber source is
+        // not supplying motion: do NOT invent movement or advertise success.
+        if (odin_deck_sensors_enabled.load(std::memory_order_relaxed)) {
+            bool live_imu = false;
+            for (int i = 24; i < 36; ++i) {
+                live_imu |= packet[i] != 0;
+            }
+            if (live_imu) {
+                constexpr float gyro_scale = 2000.0f *
+                    (std::numbers::pi_v<float> / 180.0f) / 32768.0f;
+                constexpr float accel_scale = 2.0f * SDL_STANDARD_GRAVITY / 32768.0f;
+                const float gyro[3] = {
+                    OdinDeckS16(packet + 30) * gyro_scale,
+                    OdinDeckS16(packet + 34) * gyro_scale,
+                    -OdinDeckS16(packet + 32) * gyro_scale,
+                };
+                const float accel[3] = {
+                    OdinDeckS16(packet + 24) * accel_scale,
+                    OdinDeckS16(packet + 28) * accel_scale,
+                    -OdinDeckS16(packet + 26) * accel_scale,
+                };
+                const Uint64 timestamp = SDL_GetTicksNS();
+                SDL_SendJoystickVirtualSensorData(odin_deck_joystick, SDL_SENSOR_GYRO,
+                                                   timestamp, gyro, 3);
+                SDL_SendJoystickVirtualSensorData(odin_deck_joystick, SDL_SENSOR_ACCEL,
+                                                   timestamp, accel, 3);
+                if (!odin_deck_motion_reported.exchange(true)) {
+                    LOG_INFO(Input, "Odin deck-uhid: first nonzero gyroscope/accelerometer report");
+                }
+            }
+        }
         std::copy_n(packet, 64, previous.begin());
         seen = true;
     }
 }
 
 static void StopOdinDeckBridge() {
+    odin_deck_sensors_enabled.store(false);
     odin_deck_stop.store(true);
     if (odin_deck_reader.joinable()) odin_deck_reader.join();
     if (odin_deck_joystick) SDL_CloseJoystick(odin_deck_joystick);
@@ -384,6 +426,12 @@ static void StartOdinDeckBridge() {
     desc.naxes = SDL_GAMEPAD_AXIS_COUNT;
     desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1u;
     desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1u;
+    desc.nsensors = static_cast<Uint16>(std::size(odin_deck_sensor_desc));
+    desc.sensors = odin_deck_sensor_desc;
+    desc.SetSensorsEnabled = [](void*, bool enabled) -> bool {
+        odin_deck_sensors_enabled.store(enabled);
+        return true;
+    };
     odin_deck_id = SDL_AttachVirtualJoystick(&desc);
     if (!odin_deck_id) {
         LOG_WARNING(Input, "Odin deck-uhid bridge: SDL attach failed: {}", SDL_GetError());
@@ -413,6 +461,8 @@ static void StartOdinDeckBridge() {
         return;
     }
     odin_deck_verified_path = path;
+    odin_deck_motion_reported.store(false);
+    odin_deck_sensors_enabled.store(false);
     odin_deck_stop.store(false);
     try {
         odin_deck_reader = std::thread(OdinDeckReadLoop);
