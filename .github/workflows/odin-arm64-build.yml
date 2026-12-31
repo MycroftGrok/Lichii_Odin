@@ -86,6 +86,7 @@ jobs:
             -DVulkanUtilityLibraries_FORCE_BUNDLED=ON \
             -DENABLE_UPDATE_CHECKER=OFF \
             -DUSE_CCACHE=ON -DENABLE_LTO=OFF \
+            -DENABLE_LSFG=ON -DENABLE_LSFG4=ON \
             -DCMAKE_CXX_FLAGS=-Wno-error=shadow \
             -DLICHII_BUILD_TAG=odin-build861 \
             -DLICHII_BUILD_PLATFORM=linux-aarch64 \
