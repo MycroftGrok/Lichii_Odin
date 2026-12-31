@@ -280,7 +280,13 @@ CodePtr AddressSpace::Emit(IR::Block block) {
     EmittedBlockInfo emitted;
     const std::ptrdiff_t start_offset = code.offset();
     try {
-        emitted = EmitArm64(code, std::move(block), emit_config, fastmem_manager, GetRemainingSize());
+        // Count only the writable code in this region. Veneer slots grow downward
+        // from the region's end and must not be overwritten by a long JIT block.
+        const std::ptrdiff_t bytes_left =
+            regions[current_region].veneer_begin - static_cast<std::ptrdiff_t>(code.offset());
+        ASSERT(bytes_left > 0);
+        emitted = EmitArm64(code, std::move(block), emit_config, fastmem_manager,
+                            static_cast<std::size_t>(bytes_left));
     } catch (const CodeBufferExhausted&) {
         code.set_offset(start_offset);
         ProtectCodeMemory();
