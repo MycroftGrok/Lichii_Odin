@@ -1,0 +1,87 @@
+name: Publish verified Odin 3 Ultra build without recompilation
+
+on:
+  push:
+    branches:
+      - release/odin3-861-verified-20261231
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: verified-odin3-861-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish exact verified ARM64 binary artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    if: github.ref == 'refs/heads/release/odin3-861-verified-20261231'
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TESTED_SHA: 2b2e5b1eeec4aaebde186020a5639d031d3ea97a
+      TESTED_TREE: 105dbb6077ca71ce8f306689a36c600aa0bc5d00
+      TESTED_RUN: "52977027342"
+      ARTIFACT: lichii-odin-build861-harvest-linux-aarch64
+      TAG: odin3-861-verified-20261231
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify exact Git source and successful ARM64 build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse "${TESTED_SHA}^{commit}")" = "$TESTED_SHA"
+          test "$(git rev-parse "${TESTED_SHA}^{tree}")" = "$TESTED_TREE"
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${TESTED_RUN}" --jq .head_sha)" = "$TESTED_SHA"
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${TESTED_RUN}" --jq .conclusion)" = "success"
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${TESTED_RUN}" --jq .head_branch)" = "odin/build861-upstream-harvest"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release already exists; refusing to overwrite it."
+            exit 1
+          fi
+
+      - name: Retrieve original successful build (no recompilation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/verified-release"
+          gh run download "$TESTED_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name "$ARTIFACT" --dir "$RUNNER_TEMP/verified-release"
+          cd "$RUNNER_TEMP/verified-release"
+          test -s "$ARTIFACT.AppImage"
+          test -s "$ARTIFACT.tar.gz"
+          test -s SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          test "$(grep -cE '^[a-f0-9]{64}  ' SHA256SUMS.txt)" = "2"
+          tar -tzf "$ARTIFACT.tar.gz" > "$RUNNER_TEMP/verified-tar-contents.txt"
+          grep -Fxq "lichii/usr/bin/lichii" "$RUNNER_TEMP/verified-tar-contents.txt"
+          grep -Fxq "lichii/usr/share/lichii/tools/steam-integration.py" "$RUNNER_TEMP/verified-tar-contents.txt"
+          if grep -Eiq '(Lossless\.dll|lsfg-vk\.dll|prod\.keys|title\.keys)' \
+              "$RUNNER_TEMP/verified-tar-contents.txt"; then
+            echo "::error::Unexpected proprietary content in artifact."
+            exit 1
+          fi
+          echo "PASS: Original verified ARM64 AppImage and tar.gz packages."
+
+      - name: Publish GitHub release for exact tested source commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$RUNNER_TEMP/verified-release"
+          gh release create "$TAG" \
+            "$DIR/$ARTIFACT.AppImage" \
+            "$DIR/$ARTIFACT.tar.gz" \
+            "$DIR/SHA256SUMS.txt" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$TESTED_SHA" \
+            --title "Lichii_Odin 861 — Odin 3 Ultra Verified" \
+            --notes-file docs/releases/odin3-861-verified-20261231.md
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,url,isDraft,isPrerelease --jq .
+          test "$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq .object.sha)" = "$TESTED_SHA"
+          echo "PASS: Published exact tested commit, with verified binaries."
