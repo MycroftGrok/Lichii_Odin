@@ -4671,4 +4671,3 @@ TEST_CASE("Releasing kept buffers keeps full ticks until the delayed destruction
         CHECK_FALSE(f.cache->NeedsFullFrameTick());
     }
 }
-
