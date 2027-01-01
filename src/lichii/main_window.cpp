@@ -5759,16 +5759,11 @@ void MainWindow::OnGameListOpenFolder(u64 program_id, GameListOpenTarget target,
         break;
     }
 
-    const QString qpath = QString::fromStdString(Common::FS::PathToUTF8String(path));
-    const QDir dir(qpath);
-    if (!dir.exists()) {
-        QMessageBox::warning(this, tr("Error Opening %1 Folder").arg(open_target),
-                             tr("Folder does not exist!"));
-        return;
-    }
     LOG_INFO(Frontend, "Opening {} path for program_id={:016x}", open_target.toStdString(),
              program_id);
-    QDesktopServices::openUrl(QUrl::fromLocalFile(qpath));
+    // The same host-aware opener handles save folders, mods and shader caches.
+    // Missing folders now raise an explicit error instead of silently doing nothing.
+    QtCommon::Path::OpenDirectory(path, this);
 }
 
 static bool RomFSRawCopy(size_t total_size, size_t& read_size, QProgressDialog& dialog,

@@ -3,7 +3,9 @@
 #include "controller_routing.h"
 
 #include <algorithm>
+#include <array>
 #include <string>
+#include <string_view>
 #include <limits>
 #include <vector>
 
@@ -20,6 +22,7 @@
 
 #include "common/param_package.h"
 #include "common/settings.h"
+#include "common/settings_input.h"
 #include "core/core.h"
 #include "hid_core/hid_core.h"
 #include "input_common/main.h"
@@ -359,6 +362,82 @@ QString Signature(const ScanResult& result, bool prefer_external,
         QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex());
 }
 
+
+/**
+ * Odin 3 Ultra / InputPlumber deck-uhid mapping recaptured after an
+ * incorrect earlier mapping was superseded on 2027-01-01 at 17:32 EST. Applies only to the verified virtual
+ * 28DE:12F0 bridge, never to a generic SDL pad or an external Steam Controller.
+ * All 22 button bindings, two analogs and both motion inputs are preserved.
+ * The device GUID and SDL port are taken from the *detected* bridge, rather
+ * than assuming the exact instance/port from the original capture.
+ */
+bool IsVerifiedOdin3DeckBridge(const Candidate& candidate) {
+#ifdef Q_OS_LINUX
+    if (!candidate.built_in || candidate.device.Get("engine", "") != "sdl" ||
+        !candidate.name.startsWith(QStringLiteral("AYN Odin3 Gamepad deck-uhid bridge"))) {
+        return false;
+    }
+    const QString compatible = ReadSmall(QStringLiteral("/proc/device-tree/compatible")).toLower();
+    const std::string guid = candidate.device.Get("guid", "");
+    return compatible.contains(QStringLiteral("ayn,odin3")) &&
+           compatible.contains(QStringLiteral("qcom,sm8750")) &&
+           guid.starts_with("ff000000de280000f012");
+#else
+    return false;
+#endif
+}
+
+void ApplyVerifiedOdin3Bindings(std::size_t player_index, const Candidate& candidate) {
+    if (player_index != 0 || !IsVerifiedOdin3DeckBridge(candidate))
+        return;
+    auto& player = Settings::values.players.GetValue(true)[player_index];
+    static const std::array<const char*, Settings::NativeButton::NumButtons> buttons = {{
+        "engine:sdl,pad:0,button:1",  // A (verified 2027-01-01)
+        "engine:sdl,pad:0,button:0",  // B
+        "engine:sdl,pad:0,button:3",  // X
+        "engine:sdl,pad:0,button:2",  // Y
+        "engine:sdl,button:7",       // Left stick click
+        "engine:sdl,button:8",       // Right stick click
+        "engine:sdl,pad:0,button:9",  // L (verified shoulder)
+        "engine:sdl,pad:0,button:10", // R (verified shoulder)
+        "engine:sdl,threshold:0.500000,pad:0,axis:4", // ZL (analog trigger)
+        "engine:sdl,threshold:0.500000,pad:0,axis:5", // ZR (analog trigger)
+        "engine:sdl,pad:0,button:6",  // Plus
+        "engine:sdl,pad:0,button:4",  // Minus
+        "engine:sdl,pad:0,button:13", // D-pad left
+        "engine:sdl,pad:0,button:11", // D-pad up
+        "engine:sdl,pad:0,button:14", // D-pad right
+        "engine:sdl,pad:0,button:12", // D-pad down
+        "engine:sdl,button:9",       // SL left
+        "engine:sdl,button:10",      // SR left
+        "engine:sdl,pad:0,button:16", // Home
+        "engine:sdl,button:15",      // Screenshot
+        "engine:sdl,button:9",       // SL right
+        "engine:sdl,button:10",      // SR right
+    }};
+    static const std::array<const char*, Settings::NativeAnalog::NumAnalogs> analogs = {{
+        "engine:sdl,axis_x:1,threshold:0.500000,range:0.950000,"
+        "deadzone:0.150000,axis_y:0,invert_x:-",
+        "engine:sdl,axis_x:3,threshold:0.500000,range:0.950000,"
+        "deadzone:0.150000,invert_y:-,axis_y:2",
+    }};
+    static const std::array<const char*, Settings::NativeMotion::NumMotions> motions = {{
+        "engine:sdl,motion:0", "engine:sdl,motion:0",
+    }};
+    const auto exact = [&candidate](const char* captured) {
+        Common::ParamPackage binding{std::string(captured)};
+        binding.Set("guid", candidate.device.Get("guid", ""));
+        binding.Set("port", candidate.device.Get("port", 0));
+        return binding.Serialize();
+    };
+    for (std::size_t i = 0; i < buttons.size(); ++i)
+        player.buttons[i] = exact(buttons[i]);
+    for (std::size_t i = 0; i < analogs.size(); ++i)
+        player.analogs[i] = exact(analogs[i]);
+    for (std::size_t i = 0; i < motions.size(); ++i)
+        player.motions[i] = exact(motions[i]);
+}
+
 void MapPlayer(std::size_t index, const Candidate* candidate,
                const InputCommon::InputSubsystem& input) {
     auto& players = Settings::values.players.GetValue(true);
@@ -387,6 +466,9 @@ void MapPlayer(std::size_t index, const Candidate* candidate,
         const auto n = static_cast<std::size_t>(key);
         if (n < p.motions.size()) p.motions[n] = value.Serialize();
     }
+    // Exact Odin 3 default, instead of generic SDL's wrong shoulder/trigger mapping.
+    // This function is only called during an explicitly permitted automatic assignment.
+    ApplyVerifiedOdin3Bindings(index, *candidate);
 }
 } // namespace
 
@@ -654,11 +736,11 @@ bool MaybeApply(const InputCommon::InputSubsystem& input, Core::System& system,
     const bool topology_unchanged =
         sig == prefs.value(QStringLiteral("last_signature")).toString();
 
-    // A genuine controller hotplug is an automatic routing event.
-    // Only pause for changed mappings when the device lineup is unchanged.
+    // A manual remap is authoritative even if controllers are hotplugged.
+    // Require an explicit routing takeover before replacing it.
     const QString current_p1 = PlayerHash(0);
     const QString current_p2 = PlayerHash(1);
-    if (!takeover && !last_p1.isEmpty() && topology_unchanged &&
+    if (!takeover && !last_p1.isEmpty() &&
         (last_p1 != current_p1 || last_p2 != current_p2)) {
         // Diagnostic only: identify which mapping changed without altering routing.
         say(QStringLiteral(
