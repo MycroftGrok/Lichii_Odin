@@ -38,3 +38,24 @@ then crash when the game closed. That test predates this corrected controller
 capture. The new source/defaults have not yet passed real-world startup,
 manual-mapping preservation, or game-close tests. Do not merge or replace the
 published stable release until both the input regression and crash are resolved.
+
+## 2027-01-01 crash-diagnostic correction
+
+The official 861 runtime log shows the deck-uhid bridge's *raw SDL* GUID
+`ff00f4c7de280000f012000000007601`, but the driver's `GetGUID()`
+normalizes away the two-byte name checksum. The normalized input GUID
+`ff000000de280000f012000000007601` agrees with the saved mapping.
+This is not a saved GUID mismatch.
+
+The SDL device's display label includes its port suffix:
+`AYN Odin3 Gamepad deck-uhid bridge 0`. The prior exact-name test in
+`IsVerifiedOdin3DeckBridge` would have failed; accept the verified bridge
+name plus its per-device suffix. Still require verified device-tree identity,
+built-in SDL provenance and normalized VID/PID GUID.
+
+The uploaded crash diagnostic contains a successful frontend shutdown,
+no systemd coredump, repeated emulation ForceStop after waiting during game
+stops, NVMap unpin imbalance and abandoned buffer-queue warnings. These
+warnings and the Friend empty-notification queue log storm are **not**
+confirmed fatal crashes. PR #9 remains blocked pending actual crash backtrace
+and verified controller and folder tests on the handheld.

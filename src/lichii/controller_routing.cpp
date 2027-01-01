@@ -374,7 +374,7 @@ QString Signature(const ScanResult& result, bool prefer_external,
 bool IsVerifiedOdin3DeckBridge(const Candidate& candidate) {
 #ifdef Q_OS_LINUX
     if (!candidate.built_in || candidate.device.Get("engine", "") != "sdl" ||
-        candidate.name != QStringLiteral("AYN Odin3 Gamepad deck-uhid bridge")) {
+        !candidate.name.startsWith(QStringLiteral("AYN Odin3 Gamepad deck-uhid bridge"))) {
         return false;
     }
     const QString compatible = ReadSmall(QStringLiteral("/proc/device-tree/compatible")).toLower();

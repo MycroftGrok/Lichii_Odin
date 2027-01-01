@@ -50,6 +50,12 @@ for key in [
 manual=routing.split('if (!takeover && !last_p1.isEmpty() &&',1)[1].split(') {',1)[0]
 assert "topology_unchanged" not in manual
 assert "last_p1 != current_p1 || last_p2 != current_p2" in manual
+# The actual SDL display label is suffixed with the pad port ("... bridge 0").
+# Exact-name equality used to reject a verified bridge before any binding applied.
+assert '!candidate.name.startsWith(QStringLiteral("AYN Odin3 Gamepad deck-uhid bridge"))' in routing
+assert 'candidate.name != QStringLiteral("AYN Odin3 Gamepad deck-uhid bridge")' not in routing
+# GetGUID() intentionally strips SDL's two-byte name CRC, unlike raw SDL logs.
+assert 'guid.starts_with("ff000000de280000f012")' in routing
 assert "QtCommon::Path::OpenDirectory(path, this);" in main
 assert "return OpenDirectory(shader_cache_folder_path, parent);" in folders
 assert "org.freedesktop.portal.OpenURI.OpenURI" in folders
