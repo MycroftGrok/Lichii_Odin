@@ -15,14 +15,15 @@ def items(name):
     assert m, "Missing " + name
     return re.findall(r'"([^"]*)"', m.group(1))
 
+# Updated 17:32 EST capture after the earlier incorrect first mapping.
 # Exact captured SDL bindings; the GUID and port are deliberately dynamic.
 buttons = [
- "engine:sdl,pad:0,button:0", "engine:sdl,pad:0,button:1",
- "engine:sdl,pad:0,button:2", "engine:sdl,pad:0,button:3",
+ "engine:sdl,pad:0,button:1", "engine:sdl,pad:0,button:0",
+ "engine:sdl,pad:0,button:3", "engine:sdl,pad:0,button:2",
  "engine:sdl,button:7", "engine:sdl,button:8",
+ "engine:sdl,pad:0,button:9", "engine:sdl,pad:0,button:10",
  "engine:sdl,threshold:0.500000,pad:0,axis:4",
  "engine:sdl,threshold:0.500000,pad:0,axis:5",
- "engine:sdl,pad:0,button:9", "engine:sdl,pad:0,button:10",
  "engine:sdl,pad:0,button:6", "engine:sdl,pad:0,button:4",
  "engine:sdl,pad:0,button:13", "engine:sdl,pad:0,button:11",
  "engine:sdl,pad:0,button:14", "engine:sdl,pad:0,button:12",

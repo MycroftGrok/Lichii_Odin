@@ -364,8 +364,8 @@ QString Signature(const ScanResult& result, bool prefer_external,
 
 
 /**
- * Odin 3 Ultra / InputPlumber deck-uhid mapping captured after manual
- * controller verification on 2027-01-01. Applies only to the verified virtual
+ * Odin 3 Ultra / InputPlumber deck-uhid mapping recaptured after an
+ * incorrect earlier mapping was superseded on 2027-01-01 at 17:32 EST. Applies only to the verified virtual
  * 28DE:12F0 bridge, never to a generic SDL pad or an external Steam Controller.
  * All 22 button bindings, two analogs and both motion inputs are preserved.
  * The device GUID and SDL port are taken from the *detected* bridge, rather
@@ -392,16 +392,16 @@ void ApplyVerifiedOdin3Bindings(std::size_t player_index, const Candidate& candi
         return;
     auto& player = Settings::values.players.GetValue(true)[player_index];
     static const std::array<const char*, Settings::NativeButton::NumButtons> buttons = {{
-        "engine:sdl,pad:0,button:0",  // A
-        "engine:sdl,pad:0,button:1",  // B
-        "engine:sdl,pad:0,button:2",  // X
-        "engine:sdl,pad:0,button:3",  // Y
+        "engine:sdl,pad:0,button:1",  // A (verified 2027-01-01)
+        "engine:sdl,pad:0,button:0",  // B
+        "engine:sdl,pad:0,button:3",  // X
+        "engine:sdl,pad:0,button:2",  // Y
         "engine:sdl,button:7",       // Left stick click
         "engine:sdl,button:8",       // Right stick click
-        "engine:sdl,threshold:0.500000,pad:0,axis:4", // L (actual Odin control)
-        "engine:sdl,threshold:0.500000,pad:0,axis:5", // R (actual Odin control)
-        "engine:sdl,pad:0,button:9",  // ZL
-        "engine:sdl,pad:0,button:10", // ZR
+        "engine:sdl,pad:0,button:9",  // L (verified shoulder)
+        "engine:sdl,pad:0,button:10", // R (verified shoulder)
+        "engine:sdl,threshold:0.500000,pad:0,axis:4", // ZL (analog trigger)
+        "engine:sdl,threshold:0.500000,pad:0,axis:5", // ZR (analog trigger)
         "engine:sdl,pad:0,button:6",  // Plus
         "engine:sdl,pad:0,button:4",  // Minus
         "engine:sdl,pad:0,button:13", // D-pad left

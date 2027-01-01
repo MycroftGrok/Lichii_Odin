@@ -1,17 +1,19 @@
 # Odin 3 corrected controller map (captured 2027-01-01)
 
 The corrected controls were exported from the installed official ARM64 release,
-input configuration SHA256 `cb381babab17292f51fcbe734bc6ec3f18d8aa9359802fa299ed890a4afdac6d`.
+new input configuration SHA256 `763c19d0a903231c0f0b85460ca00dedec42bfe97bd291be1a68c00af814de36`.
+This is the **17:32:27 EST** recapture, superseding the earlier incorrect
+14:42 mapping. The older capture MUST NOT be used as a default.
 Only the verified AYN Odin3 SM8750 virtual deck-UHID controller (28DE:12F0)
 receives this initial auto-assigned mapping; other controllers and user-created
 profiles remain untouched.
 
 | Input | Verified mapping |
 | --- | --- |
-| A/B/X/Y | SDL buttons 0/1/2/3 |
+| A/B/X/Y | SDL buttons **1/0/3/2** |
 | L-stick/R-stick click | buttons 7/8 |
-| L/R | axes 4/5, threshold 0.5 |
-| ZL/ZR | buttons 9/10 |
+| L/R | SDL **buttons 9/10** |
+| ZL/ZR | SDL **axes 4/5**, threshold 0.5 |
 | Plus/Minus | buttons 6/4 |
 | D-left/up/right/down | 13/11/14/12 |
 | Home/Screenshot | 16/15 |
@@ -28,3 +30,11 @@ No saves, ROMs, game data or system configuration are modified.
 
 **Not yet verified:** new ARM64 build and host KDE file-manager opening.
 Those must pass before updating the published stable release.
+
+## Runtime verification status
+
+The previous PR #9 temporary build was reported to ignore controls in Mario Kart 8,
+then crash when the game closed. That test predates this corrected controller
+capture. The new source/defaults have not yet passed real-world startup,
+manual-mapping preservation, or game-close tests. Do not merge or replace the
+published stable release until both the input regression and crash are resolved.
