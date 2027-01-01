@@ -13,7 +13,7 @@ def items(name):
         + name + r' = \{\{(.*?)\}\};',
         routing, re.S)
     assert m, "Missing " + name
-    return re.findall(r'"(engine:sdl[^"]*)"', m.group(1))
+    return re.findall(r'"([^"]*)"', m.group(1))
 
 # Exact captured SDL bindings; the GUID and port are deliberately dynamic.
 buttons = [
